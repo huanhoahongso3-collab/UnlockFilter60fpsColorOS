@@ -1,9 +1,11 @@
-name: Build and Release Dev APK
+name: Build and Release APK
 
 on:
   push:
     branches:
       - main
+    tags:
+      - "v*"
   workflow_dispatch:
 
 permissions:
@@ -43,19 +45,31 @@ jobs:
         run: |
           gradle assembleRelease --no-daemon
 
-      - name: Rename release APK
+      - name: Prepare release APK
+        id: apk
         run: |
-          cp app/build/outputs/apk/release/app-release.apk UnlockFilter60fpsColorOS-dev.apk
-          ls -lh UnlockFilter60fpsColorOS-dev.apk
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            TAG="${GITHUB_REF#refs/tags/}"
+            APK_NAME="UnlockFilter60fpsColorOS-${TAG}.apk"
+            echo "is_release=true" >> "$GITHUB_OUTPUT"
+            echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          else
+            APK_NAME="UnlockFilter60fpsColorOS-dev.apk"
+            echo "is_release=false" >> "$GITHUB_OUTPUT"
+            echo "tag=dev" >> "$GITHUB_OUTPUT"
+          fi
+          cp app/build/outputs/apk/release/app-release.apk "${APK_NAME}"
+          echo "apk_name=${APK_NAME}" >> "$GITHUB_OUTPUT"
+          ls -lh "${APK_NAME}"
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: UnlockFilter60fpsColorOS-dev
-          path: UnlockFilter60fpsColorOS-dev.apk
+          name: ${{ steps.apk.outputs.apk_name }}
+          path: ${{ steps.apk.outputs.apk_name }}
 
       - name: Force-update dev tag
-        if: github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch'
+        if: steps.apk.outputs.is_release == 'false'
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
@@ -63,6 +77,7 @@ jobs:
           git push -f origin dev
 
       - name: Publish dev prerelease
+        if: steps.apk.outputs.is_release == 'false'
         uses: softprops/action-gh-release@v2
         with:
           tag_name: dev
@@ -73,6 +88,25 @@ jobs:
             Automated signed dev build from commit `${{ github.sha }}`.
 
             - Target: `com.oplus.camera` (ColorOS / Oplus Camera)
-            - Unlocks video filters at 1080p 60fps & 4K 60fps by patching `ProtobufFeatureConfig$FeatureTable` (`video_mode`).
+            - Unlocks video filters at 1080p 60fps & 4K 60fps via `ProtobufFeatureConfig$FeatureTable` patching.
+            - Prevents video filter auto-reset on mode switch and enables immediate 60fps preview refresh via DexKit-resolved `FilterPresenter` hooks.
           files: |
-            UnlockFilter60fpsColorOS-dev.apk
+            ${{ steps.apk.outputs.apk_name }}
+
+      - name: Publish official release
+        if: steps.apk.outputs.is_release == 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.apk.outputs.tag }}
+          name: UnlockFilter60fpsColorOS ${{ steps.apk.outputs.tag }}
+          prerelease: false
+          make_latest: "true"
+          body: |
+            Official signed release `${{ steps.apk.outputs.tag }}` (`${{ github.sha }}`).
+
+            ### Features
+            - Unlocks video filters at **1080p 60fps** and **4K 60fps** in ColorOS / Oplus Camera (`com.oplus.camera`).
+            - Fixes video filter auto-reset when switching to another mode and returning to Video (respects Keep Filter).
+            - Uses **DexKit** fingerprinting + on-disk caching to work automatically across ColorOS / Oplus Camera updates without hardcoded obfuscated names.
+          files: |
+            ${{ steps.apk.outputs.apk_name }}
