@@ -5,6 +5,8 @@ import de.robv.android.xposed.XC_MethodHook
 import de.robv.android.xposed.XposedBridge
 import de.robv.android.xposed.XposedHelpers
 import de.robv.android.xposed.callbacks.XC_LoadPackage
+import org.json.JSONArray
+import org.json.JSONObject
 import org.luckypray.dexkit.DexKitBridge
 import org.luckypray.dexkit.wrap.DexMethod
 import java.io.File
@@ -26,8 +28,13 @@ class MainHook : IXposedHookLoadPackage {
             "com.oplus.ocs.camera.configure.ProtobufFeatureConfig\$Feature"
         private const val FEATURE_KEY_CLASS =
             "com.oplus.ocs.camera.config.FeatureKey"
+        private const val UPDATE_HELPER_CLASS =
+            "com.oplus.ocs.camera.consumer.apsAdapter.update.UpdateHelper"
+        private const val CAMERA_CONFIG_CLASS =
+            "com.oplus.camera.configure.CameraConfig"
 
         private const val MODE_VIDEO = "video_mode"
+        private const val MODE_PHOTO = "photo_mode"
         private const val MODE_COMMON_VIDEO = "commonVideo"
         private const val FILTER_FEATURE_NAME = "com.oplus.camera.feature.filter"
         private const val FILTER_FEATURE_KEY = "feature_filter_index"
@@ -36,6 +43,8 @@ class MainHook : IXposedHookLoadPackage {
         private const val FILTER_ENTRY_TYPE =
             "main_menu,other_app,video_other_app,quick_launch,watch,gimbal"
         private const val FILTER_VALUE_TYPE = "int"
+
+        private const val AI_GUIDE_FEATURE = "com.oplus.camera.feature.ai_capture_guide"
 
         private const val VIDEO_SIZE_FEATURE = "com.oplus.camera.feature.video_size"
         private const val VIDEO_FPS_FEATURE = "com.oplus.configure.video.fps"
@@ -59,8 +68,54 @@ class MainHook : IXposedHookLoadPackage {
             "front_main"
         )
 
+        private val REAR_CAMERAS = listOf(
+            "rear_main",
+            "rear_wide",
+            "rear_sat",
+            "rear_tele"
+        )
+
+        // VendorTags injected into oplus_camera_config (Color Palette / LUT + Offline AI Composition)
+        private val VENDOR_TAG_OVERRIDES = listOf(
+            // Color Palette / LUT Color
+            VendorTagOverride("com.oplus.feature.color.palette.support", "Byte", "1", "1"),
+            VendorTagOverride("com.oplus.palette.capture.enable", "Byte", "1", "1"),
+            VendorTagOverride("com.oplus.3d.lut.support", "Byte", "1", "1"),
+            VendorTagOverride("com.oplus.camera.preview.hdr.transform.lut.video.support", "Byte", "1", "1"),
+            // Offline Local AI Composition / Photo Guide (cloud inspiration explicitly disabled)
+            VendorTagOverride("com.oplus.ai.capture.guide.support", "String", "1", "common"),
+            VendorTagOverride("com.oplus.ai.capture.guide.exit.thermal", "Byte", "1", "12"),
+            VendorTagOverride("com.oplus.feature.aicomposition.realscene.support", "Byte", "1", "1"),
+            VendorTagOverride("com.oplus.ai.perfect.shot.guide.support", "Byte", "1", "1"),
+            VendorTagOverride("com.oplus.feature.aicomposition.inspiration.support", "Byte", "1", "0")
+        )
+
+        private val BOOLEAN_CONFIG_OVERRIDES = mapOf(
+            "com.oplus.feature.color.palette.support" to true,
+            "com.oplus.palette.capture.enable" to true,
+            "com.oplus.3d.lut.support" to true,
+            "com.oplus.camera.preview.hdr.transform.lut.video.support" to true,
+            "com.oplus.feature.aicomposition.realscene.support" to true,
+            "com.oplus.ai.perfect.shot.guide.support" to true,
+            "com.oplus.feature.aicomposition.inspiration.support" to false
+        )
+
         private val inResetCheck = ThreadLocal<Int>()
         private val inFilterVideoCheck = ThreadLocal<Int>()
+    }
+
+    private data class VendorTagOverride(
+        val tag: String,
+        val type: String,
+        val count: String,
+        val value: String
+    ) {
+        fun toJson(): JSONObject = JSONObject().apply {
+            put("VendorTag", tag)
+            put("Type", type)
+            put("Count", count)
+            put("Value", value)
+        }
     }
 
     private data class ResolvedHooks(
@@ -75,6 +130,8 @@ class MainHook : IXposedHookLoadPackage {
         if (lpparam.packageName != TARGET_PKG) return
 
         val classLoader = lpparam.classLoader
+        hookOplusCameraConfig(classLoader)
+        hookCameraConfigBoolean(classLoader)
         hookProtobufFeatureTable(classLoader)
 
         val resolved = resolveWithCache(lpparam)
@@ -82,6 +139,107 @@ class MainHook : IXposedHookLoadPackage {
             hookResolvedFilterPresenter(resolved, classLoader)
         } else {
             XposedBridge.log("[$TAG] DexKit failed to resolve FilterPresenter hooks")
+        }
+    }
+
+    private fun hookOplusCameraConfig(classLoader: ClassLoader) {
+        runCatching {
+            val helperClass = XposedHelpers.findClass(UPDATE_HELPER_CLASS, classLoader)
+            XposedBridge.hookAllMethods(helperClass, "getValidConfigData", object : XC_MethodHook() {
+                override fun afterHookedMethod(param: MethodHookParam) {
+                    val isCameraConfig = param.args.any { it == "oplus_camera_config" }
+                    if (!isCameraConfig) return
+
+                    val raw = param.result as? String ?: return
+                    if (raw.isBlank()) return
+
+                    runCatching {
+                        val modified = injectVendorTags(raw)
+                        if (modified != null) {
+                            param.result = modified
+                            XposedBridge.log("[$TAG] Injected ${VENDOR_TAG_OVERRIDES.size} LUT/Palette/OfflineGuide VendorTags into oplus_camera_config")
+                        }
+                    }.onFailure { err ->
+                        XposedBridge.log("[$TAG] Failed to patch oplus_camera_config: ${err.message}")
+                    }
+                }
+            })
+            XposedBridge.log("[$TAG] Hooked UpdateHelper.getValidConfigData")
+        }.onFailure {
+            XposedBridge.log("[$TAG] Failed to hook UpdateHelper.getValidConfigData: ${it.message}")
+        }
+    }
+
+    private fun injectVendorTags(rawJson: String): String? {
+        val trimmed = rawJson.trim()
+        val wrapperObj: JSONObject?
+        val arr: JSONArray
+
+        if (trimmed.startsWith("[")) {
+            wrapperObj = null
+            arr = JSONArray(trimmed)
+        } else if (trimmed.startsWith("{")) {
+            wrapperObj = JSONObject(trimmed)
+            arr = when {
+                wrapperObj.has("file_data") && wrapperObj.optJSONArray("file_data") != null ->
+                    wrapperObj.getJSONArray("file_data")
+                wrapperObj.has("appConfig") && wrapperObj.optJSONArray("appConfig") != null ->
+                    wrapperObj.getJSONArray("appConfig")
+                else -> return null
+            }
+        } else {
+            return null
+        }
+
+        val existingIndex = HashMap<String, Int>(arr.length())
+        for (i in 0 until arr.length()) {
+            val obj = arr.optJSONObject(i) ?: continue
+            val tag = obj.optString("VendorTag")
+            if (tag.isNotEmpty()) {
+                existingIndex[tag] = i
+            }
+        }
+
+        for (override in VENDOR_TAG_OVERRIDES) {
+            val idx = existingIndex[override.tag]
+            if (idx != null) {
+                arr.put(idx, override.toJson())
+            } else {
+                arr.put(override.toJson())
+            }
+        }
+
+        return if (wrapperObj != null) {
+            if (wrapperObj.has("file_data")) {
+                wrapperObj.put("file_data", arr)
+            } else {
+                wrapperObj.put("appConfig", arr)
+            }
+            wrapperObj.toString()
+        } else {
+            arr.toString()
+        }
+    }
+
+    private fun hookCameraConfigBoolean(classLoader: ClassLoader) {
+        runCatching {
+            val configClass = XposedHelpers.findClass(CAMERA_CONFIG_CLASS, classLoader)
+            XposedHelpers.findAndHookMethod(
+                configClass,
+                "getConfigBooleanValue",
+                String::class.java,
+                object : XC_MethodHook() {
+                    override fun beforeHookedMethod(param: MethodHookParam) {
+                        val key = param.args[0] as? String ?: return
+                        BOOLEAN_CONFIG_OVERRIDES[key]?.let { override ->
+                            param.result = override
+                        }
+                    }
+                }
+            )
+            XposedBridge.log("[$TAG] Hooked CameraConfig.getConfigBooleanValue(String)")
+        }.onFailure {
+            XposedBridge.log("[$TAG] Failed to hook CameraConfig.getConfigBooleanValue: ${it.message}")
         }
     }
 
@@ -139,7 +297,6 @@ class MainHook : IXposedHookLoadPackage {
         return runCatching {
             System.loadLibrary("dexkit")
             DexKitBridge.create(apkPath).use { bridge ->
-                // 1. Find checkVideoFilterReset(): void () using video_size, video.fps, 4kuhd, retention strings
                 val checkResetMethod = bridge.findMethod {
                     matcher {
                         returnType = "void"
@@ -161,9 +318,6 @@ class MainHook : IXposedHookLoadPackage {
                 val presenterClassName = checkResetMethod.className
                 XposedBridge.log("[$TAG] DexKit found FilterPresenter=$presenterClassName, checkReset=${checkResetMethod.descriptor}")
 
-                // 2. From checkVideoFilterReset()'s invoked methods, find:
-                //    - getFeatureValue(String, *, Object): Object
-                //    - resetFilter(boolean): void on FilterPresenter
                 val invokes = checkResetMethod.invokes
                 val getFeatureMethod = invokes.firstOrNull { m ->
                     val params = m.paramTypeNames
@@ -179,7 +333,6 @@ class MainHook : IXposedHookLoadPackage {
                         m.returnTypeName == "void"
                 }
 
-                // 3. Find onFilterSelected(int): void on FilterPresenter
                 val onSelectedMethod = bridge.findMethod {
                     searchPackages = listOf(presenterClassName.substringBeforeLast('.', ""))
                     matcher {
@@ -194,7 +347,6 @@ class MainHook : IXposedHookLoadPackage {
                     }
                 }.firstOrNull()
 
-                // 4. Find onFeatureConflict(FeatureKey, Object): void on FilterPresenter
                 val onConflictMethod = bridge.findMethod {
                     searchPackages = listOf(presenterClassName.substringBeforeLast('.', ""))
                     matcher {
@@ -230,7 +382,6 @@ class MainHook : IXposedHookLoadPackage {
             }.getOrNull()
         }
 
-        // 1. Hook checkVideoFilterReset()
         resolveMethod(resolved.checkVideoFilterReset)?.let { method ->
             XposedBridge.hookMethod(method, object : XC_MethodHook() {
                 override fun beforeHookedMethod(param: MethodHookParam) {
@@ -249,7 +400,6 @@ class MainHook : IXposedHookLoadPackage {
             XposedBridge.log("[$TAG] Hooked checkVideoFilterReset: ${method.declaringClass.name}.${method.name}()")
         }
 
-        // 2. Safeguard: block resetFilter(boolean) while inside checkVideoFilterReset()
         resolveMethod(resolved.resetFilter)?.let { method ->
             XposedBridge.hookMethod(method, object : XC_MethodHook() {
                 override fun beforeHookedMethod(param: MethodHookParam) {
@@ -262,7 +412,6 @@ class MainHook : IXposedHookLoadPackage {
             XposedBridge.log("[$TAG] Hooked resetFilter: ${method.declaringClass.name}.${method.name}(boolean)")
         }
 
-        // 3. Hook onFilterSelected(int) for immediate preview refresh at 60fps
         resolveMethod(resolved.onFilterSelected)?.let { method ->
             XposedBridge.hookMethod(method, object : XC_MethodHook() {
                 override fun beforeHookedMethod(param: MethodHookParam) {
@@ -277,7 +426,6 @@ class MainHook : IXposedHookLoadPackage {
             XposedBridge.log("[$TAG] Hooked onFilterSelected: ${method.declaringClass.name}.${method.name}(int)")
         }
 
-        // 4. Hook getFeatureValue(String, *, Object) to spoof 1080p/30fps strictly inside checkReset/onSelected
         resolveMethod(resolved.getFeatureValue)?.let { method ->
             XposedBridge.hookMethod(method, object : XC_MethodHook() {
                 override fun beforeHookedMethod(param: MethodHookParam) {
@@ -294,7 +442,6 @@ class MainHook : IXposedHookLoadPackage {
             XposedBridge.log("[$TAG] Hooked getFeatureValue: ${method.declaringClass.name}.${method.name}")
         }
 
-        // 5. Hook onFeatureConflict(FeatureKey, Object) to block automatic feature_filter_index -> 0 reset in commonVideo
         resolveMethod(resolved.onFeatureConflict)?.let { method ->
             val stringFields = collectStringFields(method.declaringClass)
             XposedBridge.hookMethod(method, object : XC_MethodHook() {
@@ -394,14 +541,26 @@ class MainHook : IXposedHookLoadPackage {
             "getMutableModeFeatureTables"
         ) as? MutableMap<String, Any> ?: return null
 
-        val videoModeTable = modeTables[MODE_VIDEO] ?: return null
-        val videoModeBuilder = XposedHelpers.callMethod(videoModeTable, "toBuilder") ?: return null
+        val videoModified = patchVideoModeFilters(modeTables, strPool, classLoader)
+        val photoModified = patchPhotoModeAiGuide(modeTables, strPool, classLoader)
+
+        if (!videoModified && !photoModified) return null
+        return XposedHelpers.callMethod(tableBuilder, "build")
+    }
+
+    private fun patchVideoModeFilters(
+        modeTables: MutableMap<String, Any>,
+        strPool: StrPoolHelper,
+        classLoader: ClassLoader
+    ): Boolean {
+        val videoModeTable = modeTables[MODE_VIDEO] ?: return false
+        val videoModeBuilder = XposedHelpers.callMethod(videoModeTable, "toBuilder") ?: return false
 
         @Suppress("UNCHECKED_CAST")
         val cameraTypeTables = XposedHelpers.callMethod(
             videoModeBuilder,
             "getMutableCameraTypeFeatureTables"
-        ) as? MutableMap<Int, Any> ?: return null
+        ) as? MutableMap<Int, Any> ?: return false
 
         val standardCameraIndices = STANDARD_CAMERAS.map { strPool.getOrAdd(it) }.toSet()
         val strippedFromKeys = LinkedHashSet<String>()
@@ -456,7 +615,16 @@ class MainHook : IXposedHookLoadPackage {
             }
 
             if (!foundFilterFeature && camIdx in standardCameraIndices) {
-                val newFeature = buildFilterFeature(strPool, classLoader)
+                val newFeature = buildFeature(
+                    strPool = strPool,
+                    classLoader = classLoader,
+                    name = FILTER_FEATURE_NAME,
+                    key = FILTER_FEATURE_KEY,
+                    range = FILTER_VALUE_RANGE,
+                    defaultVal = FILTER_DEFAULT_VALUE,
+                    entryType = FILTER_ENTRY_TYPE,
+                    valueType = FILTER_VALUE_TYPE
+                )
                 if (newFeature != null) {
                     XposedHelpers.callMethod(camBuilder, "addFeatureList", newFeature)
                     camModified = true
@@ -469,11 +637,69 @@ class MainHook : IXposedHookLoadPackage {
             }
         }
 
-        if (!anyModified) return null
+        if (anyModified) {
+            modeTables[MODE_VIDEO] = XposedHelpers.callMethod(videoModeBuilder, "build")
+            XposedBridge.log("[$TAG] Patched video_mode filter conflicts; stripped reverse conflicts from: $strippedFromKeys")
+        }
+        return anyModified
+    }
 
-        modeTables[MODE_VIDEO] = XposedHelpers.callMethod(videoModeBuilder, "build")
-        XposedBridge.log("[$TAG] Patched video_mode filter conflicts; stripped reverse conflicts from: $strippedFromKeys")
-        return XposedHelpers.callMethod(tableBuilder, "build")
+    private fun patchPhotoModeAiGuide(
+        modeTables: MutableMap<String, Any>,
+        strPool: StrPoolHelper,
+        classLoader: ClassLoader
+    ): Boolean {
+        val photoModeTable = modeTables[MODE_PHOTO] ?: return false
+        val photoModeBuilder = XposedHelpers.callMethod(photoModeTable, "toBuilder") ?: return false
+
+        @Suppress("UNCHECKED_CAST")
+        val cameraTypeTables = XposedHelpers.callMethod(
+            photoModeBuilder,
+            "getMutableCameraTypeFeatureTables"
+        ) as? MutableMap<Int, Any> ?: return false
+
+        var anyModified = false
+        for (camName in REAR_CAMERAS) {
+            val camIdx = strPool.getOrAdd(camName)
+            val camTable = cameraTypeTables[camIdx] ?: continue
+            val camBuilder = XposedHelpers.callMethod(camTable, "toBuilder") ?: continue
+            val count = XposedHelpers.callMethod(camBuilder, "getFeatureListCount") as Int
+
+            var exists = false
+            for (i in 0 until count) {
+                val feat = XposedHelpers.callMethod(camBuilder, "getFeatureList", i) ?: continue
+                val name = strPool.get(XposedHelpers.callMethod(feat, "getFeatureNameIndex") as Int)
+                val key = strPool.get(XposedHelpers.callMethod(feat, "getFeatureKeyNameIndex") as Int)
+                if (name == AI_GUIDE_FEATURE && key == AI_GUIDE_FEATURE) {
+                    exists = true
+                    break
+                }
+            }
+
+            if (!exists) {
+                val newFeature = buildFeature(
+                    strPool = strPool,
+                    classLoader = classLoader,
+                    name = AI_GUIDE_FEATURE,
+                    key = AI_GUIDE_FEATURE,
+                    range = "",
+                    defaultVal = "",
+                    entryType = FILTER_ENTRY_TYPE,
+                    valueType = "string"
+                )
+                if (newFeature != null) {
+                    XposedHelpers.callMethod(camBuilder, "addFeatureList", newFeature)
+                    cameraTypeTables[camIdx] = XposedHelpers.callMethod(camBuilder, "build")
+                    anyModified = true
+                }
+            }
+        }
+
+        if (anyModified) {
+            modeTables[MODE_PHOTO] = XposedHelpers.callMethod(photoModeBuilder, "build")
+            XposedBridge.log("[$TAG] Added offline AI Capture Guide to photo_mode")
+        }
+        return anyModified
     }
 
     private fun stripFilterConflict(feature: Any, strPool: StrPoolHelper): Any? {
@@ -518,16 +744,29 @@ class MainHook : IXposedHookLoadPackage {
         return if (changed) XposedHelpers.callMethod(featBuilder, "build") else null
     }
 
-    private fun buildFilterFeature(strPool: StrPoolHelper, classLoader: ClassLoader): Any? {
+    private fun buildFeature(
+        strPool: StrPoolHelper,
+        classLoader: ClassLoader,
+        name: String,
+        key: String,
+        range: String,
+        defaultVal: String,
+        entryType: String,
+        valueType: String
+    ): Any? {
         return runCatching {
             val featureClass = XposedHelpers.findClass(FEATURE_CLASS, classLoader)
             val builder = XposedHelpers.callStaticMethod(featureClass, "newBuilder")
-            XposedHelpers.callMethod(builder, "setFeatureNameIndex", strPool.getOrAdd(FILTER_FEATURE_NAME))
-            XposedHelpers.callMethod(builder, "setFeatureKeyNameIndex", strPool.getOrAdd(FILTER_FEATURE_KEY))
-            XposedHelpers.callMethod(builder, "setFeatureValueRangeIndex", strPool.getOrAdd(FILTER_VALUE_RANGE))
-            XposedHelpers.callMethod(builder, "setFeatureDefaultValueIndex", strPool.getOrAdd(FILTER_DEFAULT_VALUE))
-            XposedHelpers.callMethod(builder, "setEntryTypeIndex", strPool.getOrAdd(FILTER_ENTRY_TYPE))
-            XposedHelpers.callMethod(builder, "setFeatureValueTypeIndex", strPool.getOrAdd(FILTER_VALUE_TYPE))
+            XposedHelpers.callMethod(builder, "setFeatureNameIndex", strPool.getOrAdd(name))
+            XposedHelpers.callMethod(builder, "setFeatureKeyNameIndex", strPool.getOrAdd(key))
+            if (range.isNotEmpty()) {
+                XposedHelpers.callMethod(builder, "setFeatureValueRangeIndex", strPool.getOrAdd(range))
+            }
+            if (defaultVal.isNotEmpty()) {
+                XposedHelpers.callMethod(builder, "setFeatureDefaultValueIndex", strPool.getOrAdd(defaultVal))
+            }
+            XposedHelpers.callMethod(builder, "setEntryTypeIndex", strPool.getOrAdd(entryType))
+            XposedHelpers.callMethod(builder, "setFeatureValueTypeIndex", strPool.getOrAdd(valueType))
             XposedHelpers.callMethod(builder, "setGroupConflict", false)
             XposedHelpers.callMethod(builder, "build")
         }.getOrNull()
