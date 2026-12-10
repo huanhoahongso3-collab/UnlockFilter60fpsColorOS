@@ -32,6 +32,10 @@ class MainHook : IXposedHookLoadPackage {
             "com.oplus.ocs.camera.consumer.apsAdapter.update.UpdateHelper"
         private const val CAMERA_CONFIG_CLASS =
             "com.oplus.camera.configure.CameraConfig"
+        private const val PALETTE_SEEKBAR_COLORS_CLASS =
+            "com.oplus.ocs.camera.ipuapi.process.filter.palette.PaletteSeekbarColors"
+        private const val PALETTE_SEEKBAR_RECIPE_CLASS =
+            "com.oplus.ocs.camera.ipuapi.process.filter.palette.PaletteSeekbarColorRecipe"
 
         private const val MODE_VIDEO = "video_mode"
         private const val MODE_PHOTO = "photo_mode"
@@ -44,7 +48,8 @@ class MainHook : IXposedHookLoadPackage {
             "main_menu,other_app,video_other_app,quick_launch,watch,gimbal"
         private const val FILTER_VALUE_TYPE = "int"
 
-        private const val AI_GUIDE_FEATURE = "com.oplus.camera.feature.ai_capture_guide"
+        private const val AI_COMPOSITION_FEATURE = "com.oplus.camera.feature.ai_composition"
+        private const val AI_COMPOSITION_KEY = "key_ai_composition"
 
         private const val VIDEO_SIZE_FEATURE = "com.oplus.camera.feature.video_size"
         private const val VIDEO_FPS_FEATURE = "com.oplus.configure.video.fps"
@@ -134,6 +139,7 @@ class MainHook : IXposedHookLoadPackage {
         val classLoader = lpparam.classLoader
         hookOplusCameraConfig(classLoader)
         hookCameraConfigBoolean(classLoader)
+        hookPaletteSeekbarColors(classLoader)
         hookProtobufFeatureTable(classLoader)
 
         val resolved = resolveWithCache(lpparam)
@@ -249,6 +255,45 @@ class MainHook : IXposedHookLoadPackage {
             XposedBridge.log("[$TAG] Hooked $count CameraConfig boolean methods (incl. d(String, boolean, boolean))")
         }.onFailure {
             XposedBridge.log("[$TAG] Failed to hook CameraConfig boolean methods: ${it.message}")
+        }
+    }
+
+    private fun hookPaletteSeekbarColors(classLoader: ClassLoader) {
+        runCatching {
+            val colorsClass = XposedHelpers.findClass(PALETTE_SEEKBAR_COLORS_CLASS, classLoader)
+            val recipeClass = XposedHelpers.findClass(PALETTE_SEEKBAR_RECIPE_CLASS, classLoader)
+            val recipeCtor = recipeClass.getConstructor(IntArray::class.java)
+
+            val defaultGradient = intArrayOf(
+                0xFF6B8DD6.toInt(),
+                0xFFF5F5F5.toInt(),
+                0xFFE8A87C.toInt()
+            )
+            val cachedDefault = recipeCtor.newInstance(defaultGradient)
+
+            XposedHelpers.findAndHookMethod(
+                colorsClass,
+                "get",
+                String::class.java,
+                object : XC_MethodHook() {
+                    override fun beforeHookedMethod(param: MethodHookParam) {
+                        val key = (param.args[0] as? String).orEmpty().lowercase()
+                        val colors = when {
+                            "warm" in key || "sunset" in key || "gold" in key ->
+                                intArrayOf(0xFF4A6FA5.toInt(), 0xFFFFD194.toInt(), 0xFFFF8C42.toInt())
+                            "cool" in key || "blue" in key || "cyan" in key ->
+                                intArrayOf(0xFF1E3C72.toInt(), 0xFF74B9FF.toInt(), 0xFFE0F7FA.toInt())
+                            "bw" in key || "mono" in key || "gray" in key ->
+                                intArrayOf(0xFF222222.toInt(), 0xFF888888.toInt(), 0xFFEEEEEE.toInt())
+                            else -> null
+                        }
+                        param.result = if (colors != null) recipeCtor.newInstance(colors) else cachedDefault
+                    }
+                }
+            )
+            XposedBridge.log("[$TAG] Hooked PaletteSeekbarColors.get(String) fallback")
+        }.onFailure {
+            XposedBridge.log("[$TAG] Failed to hook PaletteSeekbarColors.get: ${it.message}")
         }
     }
 
@@ -551,8 +596,9 @@ class MainHook : IXposedHookLoadPackage {
         ) as? MutableMap<String, Any> ?: return null
 
         val videoModified = patchVideoModeFilters(modeTables, strPool, classLoader)
+        val photoModified = patchPhotoModeAiComposition(modeTables, strPool, classLoader)
 
-        if (!videoModified) return null
+        if (!videoModified && !photoModified) return null
         return XposedHelpers.callMethod(tableBuilder, "build")
     }
 
@@ -652,7 +698,7 @@ class MainHook : IXposedHookLoadPackage {
         return anyModified
     }
 
-    private fun patchPhotoModeAiGuide(
+    private fun patchPhotoModeAiComposition(
         modeTables: MutableMap<String, Any>,
         strPool: StrPoolHelper,
         classLoader: ClassLoader
@@ -678,7 +724,7 @@ class MainHook : IXposedHookLoadPackage {
                 val feat = XposedHelpers.callMethod(camBuilder, "getFeatureList", i) ?: continue
                 val name = strPool.get(XposedHelpers.callMethod(feat, "getFeatureNameIndex") as Int)
                 val key = strPool.get(XposedHelpers.callMethod(feat, "getFeatureKeyNameIndex") as Int)
-                if (name == AI_GUIDE_FEATURE && key == AI_GUIDE_FEATURE) {
+                if (name == AI_COMPOSITION_FEATURE && key == AI_COMPOSITION_KEY) {
                     exists = true
                     break
                 }
@@ -688,8 +734,8 @@ class MainHook : IXposedHookLoadPackage {
                 val newFeature = buildFeature(
                     strPool = strPool,
                     classLoader = classLoader,
-                    name = AI_GUIDE_FEATURE,
-                    key = AI_GUIDE_FEATURE,
+                    name = AI_COMPOSITION_FEATURE,
+                    key = AI_COMPOSITION_KEY,
                     range = "[on,off]",
                     defaultVal = "0",
                     entryType = FILTER_ENTRY_TYPE,
@@ -705,7 +751,7 @@ class MainHook : IXposedHookLoadPackage {
 
         if (anyModified) {
             modeTables[MODE_PHOTO] = XposedHelpers.callMethod(photoModeBuilder, "build")
-            XposedBridge.log("[$TAG] Added offline AI Capture Guide to photo_mode")
+            XposedBridge.log("[$TAG] Added offline AI Composition (key_ai_composition) to photo_mode")
         }
         return anyModified
     }
