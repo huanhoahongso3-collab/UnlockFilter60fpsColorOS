@@ -226,22 +226,29 @@ class MainHook : IXposedHookLoadPackage {
     private fun hookCameraConfigBoolean(classLoader: ClassLoader) {
         runCatching {
             val configClass = XposedHelpers.findClass(CAMERA_CONFIG_CLASS, classLoader)
-            XposedHelpers.findAndHookMethod(
-                configClass,
-                "getConfigBooleanValue",
-                String::class.java,
-                object : XC_MethodHook() {
-                    override fun beforeHookedMethod(param: MethodHookParam) {
-                        val key = param.args[0] as? String ?: return
-                        BOOLEAN_CONFIG_OVERRIDES[key]?.let { override ->
-                            param.result = override
-                        }
+            val hook = object : XC_MethodHook() {
+                override fun beforeHookedMethod(param: MethodHookParam) {
+                    val key = param.args.firstOrNull() as? String ?: return
+                    BOOLEAN_CONFIG_OVERRIDES[key]?.let { override ->
+                        param.result = override
                     }
                 }
-            )
-            XposedBridge.log("[$TAG] Hooked CameraConfig.getConfigBooleanValue(String)")
+            }
+            var count = 0
+            for (m in configClass.declaredMethods) {
+                val params = m.parameterTypes
+                if (m.returnType == Boolean::class.javaPrimitiveType &&
+                    params.isNotEmpty() &&
+                    params[0] == String::class.java &&
+                    java.lang.reflect.Modifier.isStatic(m.modifiers)
+                ) {
+                    XposedBridge.hookMethod(m, hook)
+                    count++
+                }
+            }
+            XposedBridge.log("[$TAG] Hooked $count CameraConfig boolean methods (incl. d(String, boolean, boolean))")
         }.onFailure {
-            XposedBridge.log("[$TAG] Failed to hook CameraConfig.getConfigBooleanValue: ${it.message}")
+            XposedBridge.log("[$TAG] Failed to hook CameraConfig boolean methods: ${it.message}")
         }
     }
 
