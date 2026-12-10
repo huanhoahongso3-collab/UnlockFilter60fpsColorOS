@@ -1,2 +1,4 @@
 -keep class com.dhphuc.unlockfilter60fps.MainHook { *; }
+-keep class org.luckypray.dexkit.** { *; }
 -dontwarn de.robv.android.xposed.**
+-dontwarn org.luckypray.dexkit.**

@@ -11,8 +11,12 @@ android {
         applicationId = "com.dhphuc.unlockfilter60fps"
         minSdk = 29
         targetSdk = 35
-        versionCode = 3
-        versionName = "1.0.2-dev"
+        versionCode = 4
+        versionName = "1.1.0-dev"
+
+        ndk {
+            abiFilters += listOf("arm64-v8a")
+        }
     }
 
     signingConfigs {
@@ -64,4 +68,5 @@ android {
 
 dependencies {
     compileOnly("de.robv.android.xposed:api:82")
+    implementation("org.luckypray:dexkit:2.0.7")
 }

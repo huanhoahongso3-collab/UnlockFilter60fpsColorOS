@@ -5,8 +5,15 @@ import de.robv.android.xposed.XC_MethodHook
 import de.robv.android.xposed.XposedBridge
 import de.robv.android.xposed.XposedHelpers
 import de.robv.android.xposed.callbacks.XC_LoadPackage
+import org.luckypray.dexkit.DexKitBridge
+import org.luckypray.dexkit.wrap.DexMethod
+import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
 import java.io.InputStream
+import java.lang.reflect.Field
 import java.lang.reflect.Method
+import java.util.Properties
 
 class MainHook : IXposedHookLoadPackage {
 
@@ -34,18 +41,9 @@ class MainHook : IXposedHookLoadPackage {
         private const val VIDEO_FPS_FEATURE = "com.oplus.configure.video.fps"
         private const val VIDEO_AI_ENHANCE_FEATURE = "com.oplus.camera.feature.ai_enhancement_video"
         private const val VIDEO_SIZE_1080P = "video_size_1080p"
+        private const val VIDEO_SIZE_4K = "video_size_4kuhd"
+        private const val VIDEO_RETENTION_FILTER = "oplus_video_filter_portrait_retention"
 
-        // OplusCamera FilterPresenter (rg.v -> wc.u) & FilterFeatureKeys (qg.a) & FilterMode (qg.c)
-        private const val FILTER_PRESENTER_CLASS = "rg.v"
-        private const val FILTER_KEYS_CLASS = "qg.a"
-        private const val FILTER_MODE_CLASS = "qg.c"
-        private const val METHOD_CHECK_VIDEO_FILTER_RESET = "L4"
-        private const val METHOD_RESET_FILTER = "E4"
-        private const val METHOD_ON_FILTER_SELECTED = "s4"
-        private const val METHOD_ON_FEATURE_CONFLICT = "m0"
-        private const val METHOD_GET_FEATURE_VALUE = "j1"
-
-        // Hard-incompatible video features that genuinely cannot run with filters
         private val KEEP_CONFLICT_KEYS = setOf(
             "pref_video_super_eis_key",
             "key_video_dolby",
@@ -61,199 +59,283 @@ class MainHook : IXposedHookLoadPackage {
             "front_main"
         )
 
-        private val inL4 = ThreadLocal<Int>()
+        private val inResetCheck = ThreadLocal<Int>()
         private val inFilterVideoCheck = ThreadLocal<Int>()
     }
+
+    private data class ResolvedHooks(
+        val checkVideoFilterReset: String?,
+        val resetFilter: String?,
+        val onFilterSelected: String?,
+        val onFeatureConflict: String?,
+        val getFeatureValue: String?
+    )
 
     override fun handleLoadPackage(lpparam: XC_LoadPackage.LoadPackageParam) {
         if (lpparam.packageName != TARGET_PKG) return
 
         val classLoader = lpparam.classLoader
         hookProtobufFeatureTable(classLoader)
-        hookFilterPresenter(classLoader)
-        hookFilterModeLogger(classLoader)
+
+        val resolved = resolveWithCache(lpparam)
+        if (resolved != null) {
+            hookResolvedFilterPresenter(resolved, classLoader)
+        } else {
+            XposedBridge.log("[$TAG] DexKit failed to resolve FilterPresenter hooks")
+        }
     }
 
-    private fun hookFilterPresenter(classLoader: ClassLoader) {
-        val presenterClass = runCatching {
-            XposedHelpers.findClass(FILTER_PRESENTER_CLASS, classLoader)
-        }.onFailure {
-            XposedBridge.log("[$TAG] FilterPresenter ($FILTER_PRESENTER_CLASS) not found: ${it.message}")
-        }.getOrNull() ?: return
+    private fun resolveWithCache(lpparam: XC_LoadPackage.LoadPackageParam): ResolvedHooks? {
+        val apkPath = lpparam.appInfo?.sourceDir ?: return null
+        val apkFile = File(apkPath)
+        val fingerprint = "${apkFile.absolutePath}:${apkFile.length()}:${apkFile.lastModified()}"
 
-        val guardHook = object : XC_MethodHook() {
-            override fun beforeHookedMethod(param: MethodHookParam) {
-                inFilterVideoCheck.set((inFilterVideoCheck.get() ?: 0) + 1)
+        val cacheFile = runCatching {
+            val dataDir = lpparam.appInfo?.dataDir
+            if (!dataDir.isNullOrBlank()) {
+                File(File(dataDir, "cache"), "unlock_filter_60fps_dexkit_v1.properties")
+            } else null
+        }.getOrNull()
+
+        if (cacheFile != null && cacheFile.exists()) {
+            runCatching {
+                val props = Properties()
+                FileInputStream(cacheFile).use { props.load(it) }
+                if (props.getProperty("fp") == fingerprint) {
+                    val cached = ResolvedHooks(
+                        checkVideoFilterReset = props.getProperty("checkReset")?.ifBlank { null },
+                        resetFilter = props.getProperty("resetFilter")?.ifBlank { null },
+                        onFilterSelected = props.getProperty("onSelected")?.ifBlank { null },
+                        onFeatureConflict = props.getProperty("onConflict")?.ifBlank { null },
+                        getFeatureValue = props.getProperty("getFeature")?.ifBlank { null }
+                    )
+                    if (cached.checkVideoFilterReset != null) {
+                        XposedBridge.log("[$TAG] Loaded DexKit cache: $cached")
+                        return cached
+                    }
+                }
             }
+        }
 
-            override fun afterHookedMethod(param: MethodHookParam) {
-                val depth = (inFilterVideoCheck.get() ?: 1) - 1
-                if (depth <= 0) inFilterVideoCheck.remove() else inFilterVideoCheck.set(depth)
+        val fresh = scanWithDexKit(apkPath) ?: return null
+        if (cacheFile != null) {
+            runCatching {
+                cacheFile.parentFile?.mkdirs()
+                val props = Properties().apply {
+                    setProperty("fp", fingerprint)
+                    setProperty("checkReset", fresh.checkVideoFilterReset.orEmpty())
+                    setProperty("resetFilter", fresh.resetFilter.orEmpty())
+                    setProperty("onSelected", fresh.onFilterSelected.orEmpty())
+                    setProperty("onConflict", fresh.onFeatureConflict.orEmpty())
+                    setProperty("getFeature", fresh.getFeatureValue.orEmpty())
+                }
+                FileOutputStream(cacheFile).use { props.store(it, "UnlockFilter60fpsColorOS DexKit cache") }
             }
         }
+        return fresh
+    }
 
-        // 1. Hook L4() — prevents FilterPresenter from resetting video filter to 0 when returning to Video mode at 60fps/4K
-        runCatching {
-            XposedHelpers.findAndHookMethod(
-                presenterClass,
-                METHOD_CHECK_VIDEO_FILTER_RESET,
-                object : XC_MethodHook() {
-                    override fun beforeHookedMethod(param: MethodHookParam) {
-                        inL4.set((inL4.get() ?: 0) + 1)
-                        inFilterVideoCheck.set((inFilterVideoCheck.get() ?: 0) + 1)
+    private fun scanWithDexKit(apkPath: String): ResolvedHooks? {
+        return runCatching {
+            System.loadLibrary("dexkit")
+            DexKitBridge.create(apkPath).use { bridge ->
+                // 1. Find checkVideoFilterReset(): void () using video_size, video.fps, 4kuhd, retention strings
+                val checkResetMethod = bridge.findMethod {
+                    matcher {
+                        returnType = "void"
+                        paramCount = 0
+                        usingStrings = listOf(
+                            VIDEO_SIZE_FEATURE,
+                            VIDEO_FPS_FEATURE,
+                            VIDEO_SIZE_4K,
+                            VIDEO_RETENTION_FILTER
+                        )
                     }
+                }.firstOrNull()
 
-                    override fun afterHookedMethod(param: MethodHookParam) {
-                        val l4Depth = (inL4.get() ?: 1) - 1
-                        if (l4Depth <= 0) inL4.remove() else inL4.set(l4Depth)
+                if (checkResetMethod == null) {
+                    XposedBridge.log("[$TAG] DexKit: checkVideoFilterReset() not found")
+                    return null
+                }
 
-                        val checkDepth = (inFilterVideoCheck.get() ?: 1) - 1
-                        if (checkDepth <= 0) inFilterVideoCheck.remove() else inFilterVideoCheck.set(checkDepth)
+                val presenterClassName = checkResetMethod.className
+                XposedBridge.log("[$TAG] DexKit found FilterPresenter=$presenterClassName, checkReset=${checkResetMethod.descriptor}")
+
+                // 2. From checkVideoFilterReset()'s invoked methods, find:
+                //    - getFeatureValue(String, *, Object): Object
+                //    - resetFilter(boolean): void on FilterPresenter
+                val invokes = checkResetMethod.invokes
+                val getFeatureMethod = invokes.firstOrNull { m ->
+                    val params = m.paramTypeNames
+                    params.size == 3 &&
+                        params[0] == "java.lang.String" &&
+                        params[2] == "java.lang.Object" &&
+                        m.returnTypeName == "java.lang.Object"
+                }
+
+                val resetFilterMethod = invokes.firstOrNull { m ->
+                    m.className == presenterClassName &&
+                        m.paramTypeNames == listOf("boolean") &&
+                        m.returnTypeName == "void"
+                }
+
+                // 3. Find onFilterSelected(int): void on FilterPresenter
+                val onSelectedMethod = bridge.findMethod {
+                    searchPackages = listOf(presenterClassName.substringBeforeLast('.', ""))
+                    matcher {
+                        declaredClass = presenterClassName
+                        returnType = "void"
+                        paramTypes = listOf("int")
+                        usingStrings = listOf(
+                            VIDEO_FPS_FEATURE,
+                            VIDEO_SIZE_4K,
+                            VIDEO_RETENTION_FILTER
+                        )
+                    }
+                }.firstOrNull()
+
+                // 4. Find onFeatureConflict(FeatureKey, Object): void on FilterPresenter
+                val onConflictMethod = bridge.findMethod {
+                    searchPackages = listOf(presenterClassName.substringBeforeLast('.', ""))
+                    matcher {
+                        declaredClass = presenterClassName
+                        returnType = "void"
+                        paramTypes = listOf(FEATURE_KEY_CLASS, "java.lang.Object")
+                    }
+                }.firstOrNull()
+
+                val resolved = ResolvedHooks(
+                    checkVideoFilterReset = checkResetMethod.descriptor,
+                    resetFilter = resetFilterMethod?.descriptor,
+                    onFilterSelected = onSelectedMethod?.descriptor,
+                    onFeatureConflict = onConflictMethod?.descriptor,
+                    getFeatureValue = getFeatureMethod?.descriptor
+                )
+                XposedBridge.log("[$TAG] DexKit resolved: $resolved")
+                resolved
+            }
+        }.onFailure { err ->
+            XposedBridge.log("[$TAG] DexKit scan error: ${err.message}")
+            XposedBridge.log(err)
+        }.getOrNull()
+    }
+
+    private fun hookResolvedFilterPresenter(resolved: ResolvedHooks, classLoader: ClassLoader) {
+        fun resolveMethod(descriptor: String?): Method? {
+            if (descriptor.isNullOrBlank()) return null
+            return runCatching {
+                DexMethod(descriptor).getMethodInstance(classLoader)
+            }.onFailure {
+                XposedBridge.log("[$TAG] Failed to reflect $descriptor: ${it.message}")
+            }.getOrNull()
+        }
+
+        // 1. Hook checkVideoFilterReset()
+        resolveMethod(resolved.checkVideoFilterReset)?.let { method ->
+            XposedBridge.hookMethod(method, object : XC_MethodHook() {
+                override fun beforeHookedMethod(param: MethodHookParam) {
+                    inResetCheck.set((inResetCheck.get() ?: 0) + 1)
+                    inFilterVideoCheck.set((inFilterVideoCheck.get() ?: 0) + 1)
+                }
+
+                override fun afterHookedMethod(param: MethodHookParam) {
+                    val d1 = (inResetCheck.get() ?: 1) - 1
+                    if (d1 <= 0) inResetCheck.remove() else inResetCheck.set(d1)
+
+                    val d2 = (inFilterVideoCheck.get() ?: 1) - 1
+                    if (d2 <= 0) inFilterVideoCheck.remove() else inFilterVideoCheck.set(d2)
+                }
+            })
+            XposedBridge.log("[$TAG] Hooked checkVideoFilterReset: ${method.declaringClass.name}.${method.name}()")
+        }
+
+        // 2. Safeguard: block resetFilter(boolean) while inside checkVideoFilterReset()
+        resolveMethod(resolved.resetFilter)?.let { method ->
+            XposedBridge.hookMethod(method, object : XC_MethodHook() {
+                override fun beforeHookedMethod(param: MethodHookParam) {
+                    if ((inResetCheck.get() ?: 0) > 0) {
+                        XposedBridge.log("[$TAG] Blocked resetFilter() inside checkVideoFilterReset()")
+                        param.result = null
                     }
                 }
-            )
-            XposedBridge.log("[$TAG] Hooked $FILTER_PRESENTER_CLASS.$METHOD_CHECK_VIDEO_FILTER_RESET()")
-        }.onFailure {
-            XposedBridge.log("[$TAG] Failed to hook $METHOD_CHECK_VIDEO_FILTER_RESET(): ${it.message}")
+            })
+            XposedBridge.log("[$TAG] Hooked resetFilter: ${method.declaringClass.name}.${method.name}(boolean)")
         }
 
-        // 2. Safeguard: block E4(boolean) if called from inside L4()
-        runCatching {
-            XposedHelpers.findAndHookMethod(
-                presenterClass,
-                METHOD_RESET_FILTER,
-                Boolean::class.javaPrimitiveType,
-                object : XC_MethodHook() {
-                    override fun beforeHookedMethod(param: MethodHookParam) {
-                        if ((inL4.get() ?: 0) > 0) {
-                            XposedBridge.log("[$TAG] Blocked E4() reset inside L4()")
-                            param.result = null
-                        }
-                    }
+        // 3. Hook onFilterSelected(int) for immediate preview refresh at 60fps
+        resolveMethod(resolved.onFilterSelected)?.let { method ->
+            XposedBridge.hookMethod(method, object : XC_MethodHook() {
+                override fun beforeHookedMethod(param: MethodHookParam) {
+                    inFilterVideoCheck.set((inFilterVideoCheck.get() ?: 0) + 1)
                 }
-            )
-            XposedBridge.log("[$TAG] Hooked $FILTER_PRESENTER_CLASS.$METHOD_RESET_FILTER(boolean)")
-        }.onFailure {
-            XposedBridge.log("[$TAG] Failed to hook $METHOD_RESET_FILTER(boolean): ${it.message}")
-        }
 
-        // 3. Hook s4(int) — allows immediate preview filter update at 60fps when selecting a filter
-        runCatching {
-            XposedHelpers.findAndHookMethod(
-                presenterClass,
-                METHOD_ON_FILTER_SELECTED,
-                Int::class.javaPrimitiveType,
-                guardHook
-            )
-            XposedBridge.log("[$TAG] Hooked $FILTER_PRESENTER_CLASS.$METHOD_ON_FILTER_SELECTED(int)")
-        }.onFailure {
-            XposedBridge.log("[$TAG] Failed to hook $METHOD_ON_FILTER_SELECTED(int): ${it.message}")
-        }
-
-        // 4. Hook m0(FeatureKey, Object) — block automatic conflict-engine reset of feature_filter_index -> 0 in commonVideo
-        // (Manual user selection of "Original" goes through s4(0), not m0.)
-        runCatching {
-            val featureKeyClass = XposedHelpers.findClass(FEATURE_KEY_CLASS, classLoader)
-            val filterKeysClass = XposedHelpers.findClass(FILTER_KEYS_CLASS, classLoader)
-            XposedHelpers.findAndHookMethod(
-                presenterClass,
-                METHOD_ON_FEATURE_CONFLICT,
-                featureKeyClass,
-                Any::class.java,
-                object : XC_MethodHook() {
-                    override fun beforeHookedMethod(param: MethodHookParam) {
-                        val key = param.args[0] ?: return
-                        val value = param.args[1] as? Int ?: return
-                        if (value != 0) return
-
-                        val filterIndexKey = XposedHelpers.getStaticObjectField(filterKeysClass, "h")
-                        if (key != filterIndexKey) return
-
-                        val modeName = runCatching {
-                            XposedHelpers.getObjectField(param.thisObject, "v") as? String
-                        }.getOrNull()
-                        if (modeName == MODE_COMMON_VIDEO) {
-                            XposedBridge.log("[$TAG] Blocked automatic m0(feature_filter_index, 0) reset in commonVideo")
-                            param.result = null
-                        }
-                    }
+                override fun afterHookedMethod(param: MethodHookParam) {
+                    val d = (inFilterVideoCheck.get() ?: 1) - 1
+                    if (d <= 0) inFilterVideoCheck.remove() else inFilterVideoCheck.set(d)
                 }
-            )
-            XposedBridge.log("[$TAG] Hooked $FILTER_PRESENTER_CLASS.$METHOD_ON_FEATURE_CONFLICT(FeatureKey, Object)")
-        }.onFailure {
-            XposedBridge.log("[$TAG] Failed to hook $METHOD_ON_FEATURE_CONFLICT: ${it.message}")
+            })
+            XposedBridge.log("[$TAG] Hooked onFilterSelected: ${method.declaringClass.name}.${method.name}(int)")
         }
 
-        // 5. Hook j1(String, ue$b, Object) on presenterClass hierarchy to return 1080p/30fps ONLY while inside L4()/s4()
-        val getFeatureMethod = findMethodInHierarchy(presenterClass, METHOD_GET_FEATURE_VALUE) { m ->
-            val p = m.parameterTypes
-            p.size == 3 && p[0] == String::class.java && p[2] == Any::class.java
-        }
-
-        if (getFeatureMethod != null) {
-            XposedBridge.hookMethod(getFeatureMethod, object : XC_MethodHook() {
+        // 4. Hook getFeatureValue(String, *, Object) to spoof 1080p/30fps strictly inside checkReset/onSelected
+        resolveMethod(resolved.getFeatureValue)?.let { method ->
+            XposedBridge.hookMethod(method, object : XC_MethodHook() {
                 override fun beforeHookedMethod(param: MethodHookParam) {
                     if ((inFilterVideoCheck.get() ?: 0) <= 0) return
-
                     when (param.args[0] as? String) {
                         VIDEO_SIZE_FEATURE -> param.result = VIDEO_SIZE_1080P
                         VIDEO_FPS_FEATURE -> param.result = 30
                         VIDEO_AI_ENHANCE_FEATURE -> {
-                            if ((inL4.get() ?: 0) > 0) param.result = false
+                            if ((inResetCheck.get() ?: 0) > 0) param.result = false
                         }
                     }
                 }
             })
-            XposedBridge.log(
-                "[$TAG] Hooked ${getFeatureMethod.declaringClass.name}.${getFeatureMethod.name}(String, *, Object)"
-            )
-        } else {
-            XposedBridge.log("[$TAG] Could not find $METHOD_GET_FEATURE_VALUE(String, *, Object) in $FILTER_PRESENTER_CLASS hierarchy")
+            XposedBridge.log("[$TAG] Hooked getFeatureValue: ${method.declaringClass.name}.${method.name}")
         }
-    }
 
-    private fun hookFilterModeLogger(classLoader: ClassLoader) {
-        runCatching {
-            val filterModeClass = XposedHelpers.findClass(FILTER_MODE_CLASS, classLoader)
-            for (m in filterModeClass.declaredMethods) {
-                if (m.name == "x" && m.parameterTypes.size == 4 &&
-                    m.parameterTypes[0] == String::class.java &&
-                    m.parameterTypes[2] == Int::class.javaPrimitiveType
-                ) {
-                    XposedBridge.hookMethod(m, object : XC_MethodHook() {
-                        override fun beforeHookedMethod(param: MethodHookParam) {
-                            val mode = param.args[0] as? String
-                            val idx = param.args[2] as? Int
-                            if (mode == MODE_COMMON_VIDEO && idx == 0) {
-                                val caller = Throwable().stackTrace
-                                    .drop(1)
-                                    .take(6)
-                                    .joinToString(" <- ") { "${it.className}.${it.methodName}:${it.lineNumber}" }
-                                XposedBridge.log("[$TAG] qg.c.x(commonVideo, 0) called from: $caller")
-                            }
-                        }
-                    })
-                    break
+        // 5. Hook onFeatureConflict(FeatureKey, Object) to block automatic feature_filter_index -> 0 reset in commonVideo
+        resolveMethod(resolved.onFeatureConflict)?.let { method ->
+            val stringFields = collectStringFields(method.declaringClass)
+            XposedBridge.hookMethod(method, object : XC_MethodHook() {
+                override fun beforeHookedMethod(param: MethodHookParam) {
+                    val key = param.args[0] ?: return
+                    val value = param.args[1] as? Int ?: return
+                    if (value != 0) return
+
+                    val keyName = runCatching {
+                        XposedHelpers.callMethod(key, "getName") as? String
+                    }.getOrNull()
+                    if (keyName != FILTER_FEATURE_KEY) return
+
+                    val isCommonVideo = stringFields.any { field ->
+                        runCatching { field.get(param.thisObject) as? String }.getOrNull() == MODE_COMMON_VIDEO
+                    }
+                    if (isCommonVideo) {
+                        XposedBridge.log("[$TAG] Blocked automatic conflict reset feature_filter_index=0 in commonVideo")
+                        param.result = null
+                    }
                 }
-            }
+            })
+            XposedBridge.log("[$TAG] Hooked onFeatureConflict: ${method.declaringClass.name}.${method.name}")
         }
     }
 
-    private fun findMethodInHierarchy(
-        startClass: Class<*>,
-        name: String,
-        predicate: (Method) -> Boolean
-    ): Method? {
-        var cur: Class<*>? = startClass
+    private fun collectStringFields(cls: Class<*>): List<Field> {
+        val result = ArrayList<Field>()
+        var cur: Class<*>? = cls
         while (cur != null && cur != Any::class.java) {
-            for (m in cur.declaredMethods) {
-                if (m.name == name && predicate(m)) {
-                    return m
+            for (f in cur.declaredFields) {
+                if (f.type == String::class.java) {
+                    runCatching {
+                        f.isAccessible = true
+                        result.add(f)
+                    }
                 }
             }
             cur = cur.superclass
         }
-        return null
+        return result
     }
 
     private fun hookProtobufFeatureTable(classLoader: ClassLoader) {
