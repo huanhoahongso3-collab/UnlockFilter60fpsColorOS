@@ -82,9 +82,9 @@ class MainHook : IXposedHookLoadPackage {
             VendorTagOverride("com.oplus.palette.capture.enable", "Byte", "1", "1"),
             VendorTagOverride("com.oplus.3d.lut.support", "Byte", "1", "1"),
             VendorTagOverride("com.oplus.camera.preview.hdr.transform.lut.video.support", "Byte", "1", "1"),
-            // Offline Local AI Composition / Photo Guide (cloud inspiration explicitly disabled)
-            VendorTagOverride("com.oplus.ai.capture.guide.support", "String", "1", "common"),
-            VendorTagOverride("com.oplus.ai.capture.guide.exit.thermal", "Byte", "1", "12"),
+            // Offline Local AI Composition (cloud inspiration explicitly disabled; ai_capture_guide omitted due to ColorOS 17 BaseMode.e1 recursion)
+            VendorTagOverride("com.oplus.auto.composition.enable", "Byte", "1", "1"),
+            VendorTagOverride("com.oplus.ai.composition.enable", "Byte", "1", "1"),
             VendorTagOverride("com.oplus.feature.aicomposition.realscene.support", "Byte", "1", "1"),
             VendorTagOverride("com.oplus.ai.perfect.shot.guide.support", "Byte", "1", "1"),
             VendorTagOverride("com.oplus.feature.aicomposition.inspiration.support", "Byte", "1", "0")
@@ -95,6 +95,8 @@ class MainHook : IXposedHookLoadPackage {
             "com.oplus.palette.capture.enable" to true,
             "com.oplus.3d.lut.support" to true,
             "com.oplus.camera.preview.hdr.transform.lut.video.support" to true,
+            "com.oplus.auto.composition.enable" to true,
+            "com.oplus.ai.composition.enable" to true,
             "com.oplus.feature.aicomposition.realscene.support" to true,
             "com.oplus.ai.perfect.shot.guide.support" to true,
             "com.oplus.feature.aicomposition.inspiration.support" to false
@@ -542,9 +544,8 @@ class MainHook : IXposedHookLoadPackage {
         ) as? MutableMap<String, Any> ?: return null
 
         val videoModified = patchVideoModeFilters(modeTables, strPool, classLoader)
-        val photoModified = patchPhotoModeAiGuide(modeTables, strPool, classLoader)
 
-        if (!videoModified && !photoModified) return null
+        if (!videoModified) return null
         return XposedHelpers.callMethod(tableBuilder, "build")
     }
 
