@@ -36,6 +36,10 @@ class MainHook : IXposedHookLoadPackage {
             "com.oplus.ocs.camera.ipuapi.process.filter.palette.PaletteSeekbarColors"
         private const val PALETTE_SEEKBAR_RECIPE_CLASS =
             "com.oplus.ocs.camera.ipuapi.process.filter.palette.PaletteSeekbarColorRecipe"
+        private const val PALETTE_COLORS_CLASS =
+            "com.oplus.ocs.camera.ipuapi.process.filter.palette.PaletteColors"
+        private const val PALETTE_COLOR_RECIPE_CLASS =
+            "com.oplus.ocs.camera.ipuapi.process.filter.palette.PaletteColorRecipe"
 
         private const val MODE_VIDEO = "video_mode"
         private const val MODE_PHOTO = "photo_mode"
@@ -291,9 +295,71 @@ class MainHook : IXposedHookLoadPackage {
                     }
                 }
             )
-            XposedBridge.log("[$TAG] Hooked PaletteSeekbarColors.get(String) fallback")
+            XposedHelpers.findAndHookMethod(
+                colorsClass,
+                "hasSeekbarColors",
+                String::class.java,
+                object : XC_MethodHook() {
+                    override fun beforeHookedMethod(param: MethodHookParam) {
+                        param.result = true
+                    }
+                }
+            )
+            XposedBridge.log("[$TAG] Hooked PaletteSeekbarColors.get/hasSeekbarColors fallback")
         }.onFailure {
-            XposedBridge.log("[$TAG] Failed to hook PaletteSeekbarColors.get: ${it.message}")
+            XposedBridge.log("[$TAG] Failed to hook PaletteSeekbarColors: ${it.message}")
+        }
+
+        runCatching {
+            val paletteColorsClass = XposedHelpers.findClass(PALETTE_COLORS_CLASS, classLoader)
+            val paletteRecipeClass = XposedHelpers.findClass(PALETTE_COLOR_RECIPE_CLASS, classLoader)
+            val paletteRecipeCtor = paletteRecipeClass.getConstructor(
+                IntArray::class.java,
+                IntArray::class.java,
+                IntArray::class.java,
+                IntArray::class.java
+            )
+
+            val defaultSecondary = intArrayOf(
+                0xFF2B5876.toInt(),
+                0xFF8EC5FC.toInt(),
+                0xFFE8A87C.toInt()
+            )
+            val defaultEmphasis = intArrayOf(
+                0xFF3A7BD5.toInt(),
+                0xFFF5F5F5.toInt(),
+                0xFFFF8C42.toInt()
+            )
+            val cachedPaletteRecipe = paletteRecipeCtor.newInstance(
+                defaultSecondary,
+                defaultEmphasis,
+                defaultEmphasis,
+                defaultSecondary
+            )
+
+            XposedHelpers.findAndHookMethod(
+                paletteColorsClass,
+                "get",
+                String::class.java,
+                object : XC_MethodHook() {
+                    override fun beforeHookedMethod(param: MethodHookParam) {
+                        param.result = cachedPaletteRecipe
+                    }
+                }
+            )
+            XposedHelpers.findAndHookMethod(
+                paletteColorsClass,
+                "hasPalette",
+                String::class.java,
+                object : XC_MethodHook() {
+                    override fun beforeHookedMethod(param: MethodHookParam) {
+                        param.result = true
+                    }
+                }
+            )
+            XposedBridge.log("[$TAG] Hooked PaletteColors.get/hasPalette fallback")
+        }.onFailure {
+            XposedBridge.log("[$TAG] Failed to hook PaletteColors: ${it.message}")
         }
     }
 
