@@ -6,6 +6,7 @@ import de.robv.android.xposed.XposedBridge
 import de.robv.android.xposed.XposedHelpers
 import de.robv.android.xposed.callbacks.XC_LoadPackage
 import java.io.InputStream
+import java.lang.reflect.Method
 
 class MainHook : IXposedHookLoadPackage {
 
@@ -26,6 +27,16 @@ class MainHook : IXposedHookLoadPackage {
             "main_menu,other_app,video_other_app,quick_launch,watch,gimbal"
         private const val FILTER_VALUE_TYPE = "int"
 
+        private const val VIDEO_SIZE_FEATURE = "com.oplus.camera.feature.video_size"
+        private const val VIDEO_FPS_FEATURE = "com.oplus.configure.video.fps"
+        private const val VIDEO_SIZE_1080P = "video_size_1080p"
+
+        // OplusCamera FilterPresenter (rg.v -> wc.u)
+        private const val FILTER_PRESENTER_CLASS = "rg.v"
+        private const val METHOD_CHECK_VIDEO_FILTER_RESET = "L4"
+        private const val METHOD_ON_FILTER_SELECTED = "s4"
+        private const val METHOD_GET_FEATURE_VALUE = "j1"
+
         private val REVERSE_CONFLICT_KEYS = setOf(
             "pref_video_fps_key",
             "pref_video_size_key"
@@ -38,12 +49,115 @@ class MainHook : IXposedHookLoadPackage {
             "rear_wide",
             "front_main"
         )
+
+        // Thread-local guard: only spoof video size/fps while inside FilterPresenter.L4() / s4(int)
+        private val inFilterVideoCheck = ThreadLocal<Int>()
     }
 
     override fun handleLoadPackage(lpparam: XC_LoadPackage.LoadPackageParam) {
         if (lpparam.packageName != TARGET_PKG) return
 
         val classLoader = lpparam.classLoader
+        hookProtobufFeatureTable(classLoader)
+        hookFilterPresenter(classLoader)
+    }
+
+    private fun hookFilterPresenter(classLoader: ClassLoader) {
+        val presenterClass = runCatching {
+            XposedHelpers.findClass(FILTER_PRESENTER_CLASS, classLoader)
+        }.onFailure {
+            XposedBridge.log("[$TAG] FilterPresenter ($FILTER_PRESENTER_CLASS) not found: ${it.message}")
+        }.getOrNull() ?: return
+
+        val guardHook = object : XC_MethodHook() {
+            override fun beforeHookedMethod(param: MethodHookParam) {
+                val depth = inFilterVideoCheck.get() ?: 0
+                inFilterVideoCheck.set(depth + 1)
+            }
+
+            override fun afterHookedMethod(param: MethodHookParam) {
+                val depth = (inFilterVideoCheck.get() ?: 1) - 1
+                if (depth <= 0) {
+                    inFilterVideoCheck.remove()
+                } else {
+                    inFilterVideoCheck.set(depth)
+                }
+            }
+        }
+
+        // 1. Hook L4() — prevents FilterPresenter from resetting video filter to 0 when returning to Video mode at 60fps/4K
+        runCatching {
+            XposedHelpers.findAndHookMethod(
+                presenterClass,
+                METHOD_CHECK_VIDEO_FILTER_RESET,
+                guardHook
+            )
+            XposedBridge.log("[$TAG] Hooked $FILTER_PRESENTER_CLASS.$METHOD_CHECK_VIDEO_FILTER_RESET()")
+        }.onFailure {
+            XposedBridge.log("[$TAG] Failed to hook $METHOD_CHECK_VIDEO_FILTER_RESET(): ${it.message}")
+        }
+
+        // 2. Hook s4(int) — allows immediate preview filter update at 60fps when selecting a filter
+        runCatching {
+            XposedHelpers.findAndHookMethod(
+                presenterClass,
+                METHOD_ON_FILTER_SELECTED,
+                Int::class.javaPrimitiveType,
+                guardHook
+            )
+            XposedBridge.log("[$TAG] Hooked $FILTER_PRESENTER_CLASS.$METHOD_ON_FILTER_SELECTED(int)")
+        }.onFailure {
+            XposedBridge.log("[$TAG] Failed to hook $METHOD_ON_FILTER_SELECTED(int): ${it.message}")
+        }
+
+        // 3. Hook j1(String, ue$b, Object) on presenterClass hierarchy to return 1080p/30fps ONLY while inside L4()/s4()
+        val getFeatureMethod = findMethodInHierarchy(presenterClass, METHOD_GET_FEATURE_VALUE) { m ->
+            val p = m.parameterTypes
+            p.size == 3 && p[0] == String::class.java && p[2] == Any::class.java
+        }
+
+        if (getFeatureMethod != null) {
+            XposedBridge.hookMethod(getFeatureMethod, object : XC_MethodHook() {
+                override fun beforeHookedMethod(param: MethodHookParam) {
+                    val depth = inFilterVideoCheck.get() ?: 0
+                    if (depth <= 0) return
+
+                    when (param.args[0] as? String) {
+                        VIDEO_SIZE_FEATURE -> {
+                            param.result = VIDEO_SIZE_1080P
+                        }
+                        VIDEO_FPS_FEATURE -> {
+                            param.result = 30
+                        }
+                    }
+                }
+            })
+            XposedBridge.log(
+                "[$TAG] Hooked ${getFeatureMethod.declaringClass.name}.${getFeatureMethod.name}(String, *, Object)"
+            )
+        } else {
+            XposedBridge.log("[$TAG] Could not find $METHOD_GET_FEATURE_VALUE(String, *, Object) in $FILTER_PRESENTER_CLASS hierarchy")
+        }
+    }
+
+    private fun findMethodInHierarchy(
+        startClass: Class<*>,
+        name: String,
+        predicate: (Method) -> Boolean
+    ): Method? {
+        var cur: Class<*>? = startClass
+        while (cur != null && cur != Any::class.java) {
+            for (m in cur.declaredMethods) {
+                if (m.name == name && predicate(m)) {
+                    return m
+                }
+            }
+            cur = cur.superclass
+        }
+        return null
+    }
+
+    private fun hookProtobufFeatureTable(classLoader: ClassLoader) {
         val hookCallback = object : XC_MethodHook() {
             override fun afterHookedMethod(param: MethodHookParam) {
                 val result = param.result ?: return
