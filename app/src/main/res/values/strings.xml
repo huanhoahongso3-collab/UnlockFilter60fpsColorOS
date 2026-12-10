@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">UnlockFilter60fpsColorOS</string>
+    <string name="xposed_description">Unlock video filters at 1080p 60fps &amp; 4K 60fps in ColorOS / Oplus Camera</string>
+</resources>

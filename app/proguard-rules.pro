@@ -1,0 +1,2 @@
+-keep class com.dhphuc.unlockfilter60fps.MainHook { *; }
+-dontwarn de.robv.android.xposed.**
