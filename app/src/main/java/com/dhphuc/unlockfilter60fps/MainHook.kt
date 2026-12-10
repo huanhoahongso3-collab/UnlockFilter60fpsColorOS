@@ -115,6 +115,10 @@ class MainHook : IXposedHookLoadPackage {
 
         private val inResetCheck = ThreadLocal<Int>()
         private val inFilterVideoCheck = ThreadLocal<Int>()
+        private val combineLutLock = Any()
+        @Volatile private var cachedBaseLut: FloatArray? = null
+        @Volatile private var cachedBaseLutSize: Int = 17
+        @Volatile private var cachedBaseLutKey: String? = null
     }
 
     private data class VendorTagOverride(
@@ -383,29 +387,48 @@ class MainHook : IXposedHookLoadPackage {
                 String::class.java,
                 object : XC_MethodHook() {
                     override fun beforeHookedMethod(param: MethodHookParam) {
-                        val res = runCatching {
-                            XposedHelpers.callMethod(
-                                param.thisObject,
-                                "init",
-                                param.args[0],
-                                param.args[1],
-                                param.args[2],
-                                param.args[3],
-                                param.args[4]
-                            ) as? Int ?: 0
-                        }.onFailure { err ->
-                            XposedBridge.log("[$TAG] CombineLutHelper.initV3->initV2 fallback error: ${err.message}")
-                        }.getOrDefault(0)
+                        val res = synchronized(combineLutLock) {
+                            cachedBaseLut = null
+                            cachedBaseLutKey = null
+                            runCatching {
+                                XposedHelpers.callMethod(
+                                    param.thisObject,
+                                    "init",
+                                    param.args[0],
+                                    param.args[1],
+                                    param.args[2],
+                                    param.args[3],
+                                    param.args[4]
+                                ) as? Int ?: 0
+                            }.onFailure { err ->
+                                XposedBridge.log("[$TAG] CombineLutHelper.initV3->initV2 fallback error: ${err.message}")
+                            }.getOrDefault(0)
+                        }
                         XposedBridge.log("[$TAG] CombineLutHelper.init(6-arg) redirected to initV2 -> $res")
                         param.result = res
                     }
                 }
             )
 
-            // 2) Intercept 9-arg process(IIIIFFF[String[I) BEFORE it calls the ABI-mismatched native
-            // CombineLutJNI.processV3 (which causes SIGSEGV / std::bad_alloc in libCombineLutJni.so).
-            // Delegate to the device's working 8-arg processV2(IIIIFFF[I) and apply real-time 3D LUT
-            // color grading from the Lumo Color palette parameters!
+            // Invalidate cached base LUT on release()
+            XposedHelpers.findAndHookMethod(
+                helperClass,
+                "release",
+                object : XC_MethodHook() {
+                    override fun beforeHookedMethod(param: MethodHookParam) {
+                        synchronized(combineLutLock) {
+                            cachedBaseLut = null
+                            cachedBaseLutKey = null
+                        }
+                    }
+                }
+            )
+
+            // 2) Intercept 9-arg process(x, y, v=saturation, w=contrast, z, A, B, m[], outSize[]) BEFORE it hits
+            // the ABI-mismatched native CombineLutJNI.processV3.
+            // IMPORTANT: Always pass v=0, w=0 to native processV2 so Param_BasicTone_CPU_V2::BasicToneProcessNext
+            // never crashes on negative/out-of-range palette values, cache the neutral base 3D LUT under lock,
+            // and apply real-time 3D LUT tone/contrast & saturation grading on every drag!
             XposedHelpers.findAndHookMethod(
                 helperClass,
                 "process",
@@ -420,43 +443,65 @@ class MainHook : IXposedHookLoadPackage {
                 IntArray::class.java,
                 object : XC_MethodHook() {
                     override fun beforeHookedMethod(param: MethodHookParam) {
+                        val x = param.args[0] as? Int ?: 0
+                        val y = param.args[1] as? Int ?: 0
+                        val sat = param.args[2] as? Int ?: 0
+                        val contrast = param.args[3] as? Int ?: 0
                         val paletteArgs = param.args[7] as? Array<*>
                         val outSize = param.args[8] as? IntArray ?: IntArray(1)
 
-                        val summary = paletteArgs?.take(8)?.mapIndexed { idx, v -> "$idx=$v" }?.joinToString(",")
-                        XposedBridge.log("[$TAG] CombineLutHelper.process(V3) intercepted: params=[$summary]")
+                        val baseKey = "$x:$y"
+                        val baseLut: FloatArray = synchronized(combineLutLock) {
+                            val existing = cachedBaseLut
+                            if (existing != null && cachedBaseLutKey == baseKey) {
+                                outSize[0] = cachedBaseLutSize
+                                existing
+                            } else {
+                                val tempSize = IntArray(1)
+                                val fresh = runCatching {
+                                    XposedHelpers.callMethod(
+                                        param.thisObject,
+                                        "process",
+                                        x,
+                                        y,
+                                        0,
+                                        0,
+                                        param.args[4],
+                                        param.args[5],
+                                        param.args[6],
+                                        tempSize
+                                    ) as? FloatArray
+                                }.onFailure { err ->
+                                    XposedBridge.log("[$TAG] CombineLutHelper.processV2(0,0) error: ${err.message}")
+                                }.getOrNull()
 
-                        val baseLut = runCatching {
-                            XposedHelpers.callMethod(
-                                param.thisObject,
-                                "process",
-                                param.args[0],
-                                param.args[1],
-                                param.args[2],
-                                param.args[3],
-                                param.args[4],
-                                param.args[5],
-                                param.args[6],
-                                outSize
-                            ) as? FloatArray
-                        }.onFailure { err ->
-                            XposedBridge.log("[$TAG] CombineLutHelper.processV2 fallback error: ${err.message}")
-                        }.getOrNull()
-
-                        val lut = if (baseLut != null && baseLut.size >= 3) {
-                            baseLut.copyOf()
-                        } else {
-                            outSize[0] = 17
-                            buildIdentityLut3d(17)
+                                if (fresh != null && fresh.size >= 3) {
+                                    val dim = if (tempSize[0] > 0) tempSize[0] else 17
+                                    cachedBaseLut = fresh
+                                    cachedBaseLutSize = dim
+                                    cachedBaseLutKey = baseKey
+                                    outSize[0] = dim
+                                    fresh
+                                } else {
+                                    val id = buildIdentityLut3d(17)
+                                    cachedBaseLut = id
+                                    cachedBaseLutSize = 17
+                                    cachedBaseLutKey = baseKey
+                                    outSize[0] = 17
+                                    id
+                                }
+                            }
                         }
 
-                        applyPaletteGradingToLut(lut, paletteArgs)
+                        val lut = baseLut.copyOf()
+                        applyPaletteGradingToLut(lut, sat, contrast, paletteArgs)
+                        XposedBridge.log("[$TAG] CombineLutHelper.process(V3): x=$x y=$y sat=$sat contrast=$contrast dim=${outSize[0]} len=${lut.size}")
                         param.result = lut
                     }
                 }
             )
 
-            XposedBridge.log("[$TAG] Hooked CombineLutHelper.init(6-arg) & process(9-arg) -> safe V2 + 3D LUT grading")
+            XposedBridge.log("[$TAG] Hooked CombineLutHelper.init(6-arg), release(), process(9-arg) -> safe cached V2 + real-time 3D LUT grading")
         }.onFailure {
             XposedBridge.log("[$TAG] Failed to hook CombineLutHelper: ${it.message}")
         }
@@ -480,71 +525,63 @@ class MainHook : IXposedHookLoadPackage {
         return out
     }
 
-    private fun applyPaletteGradingToLut(lut: FloatArray, paletteArgs: Array<*>?) {
-        if (paletteArgs == null || lut.size < 3) return
-        val paletteFlag = (paletteArgs.getOrNull(5) as? String)?.toIntOrNull() ?: 1
+    private fun applyPaletteGradingToLut(
+        lut: FloatArray,
+        satRaw: Int,
+        contrastRaw: Int,
+        paletteArgs: Array<*>?
+    ) {
+        if (lut.size < 3) return
+        val paletteFlag = (paletteArgs?.getOrNull(5) as? String)?.toIntOrNull() ?: 1
         if (paletteFlag == 0) return
 
-        // m[0] = q (int, e.g. hue/temp), m[1] = p (int, style), m[2] = r (int, sub/lightness),
-        // m[3] = n (float, tone/X), m[4] = o (float, color/Y)
-        val p0 = (paletteArgs.getOrNull(0) as? String)?.toFloatOrNull() ?: 0f
-        val style = (paletteArgs.getOrNull(1) as? String)?.toIntOrNull() ?: 0
-        val p2 = (paletteArgs.getOrNull(2) as? String)?.toFloatOrNull() ?: 0f
-        val tone = (paletteArgs.getOrNull(3) as? String)?.toFloatOrNull() ?: 0f
-        val color = (paletteArgs.getOrNull(4) as? String)?.toFloatOrNull() ?: 0f
+        // PalettePanelView 2D pad drives:
+        //   contrastRaw (arg[3], PaletteContrastController) -> Tone / Exposure / Contrast
+        //   satRaw      (arg[2], PaletteSaturationController) -> Saturation / Color Vibrance
+        // Typical OPPO PalettePanelView range is -50..+50 (or -100..+100).
+        val nTone = (contrastRaw / 50f).coerceIn(-1.5f, 1.5f)
+        val nSat = (satRaw / 50f).coerceIn(-1.5f, 1.5f)
 
-        // Normalize common UI ranges (-100..100 or -1..1) safely
-        fun norm(v: Float): Float = when {
-            v == -1f && tone == -1f -> 0f
-            kotlin.math.abs(v) > 2f -> (v / 100f).coerceIn(-1f, 1f)
-            else -> v.coerceIn(-1f, 1f)
-        }
+        if (nTone == 0f && nSat == 0f) return
 
-        val nTone = if (tone < -1000f || tone == -1f) 0f else norm(tone)
-        val nColor = if (color < -1000f) 0f else norm(color)
-        val nWarmth = if (p0 < -1000f) 0f else norm(p0)
-        val nSub = if (p2 < -1000f) 0f else norm(p2)
+        // Tone/Contrast axis: positive = brighter/punchier, negative = moodier/deeper shadows
+        val contrastFactor = (1.0f + nTone * 0.22f).coerceIn(0.65f, 1.45f)
+        val exposureOffset = nTone * 0.12f
+        val gamma = Math.pow(2.0, (-nTone * 0.28).toDouble()).toFloat()
 
-        // Subtle style presets so each Lumo Color style has a distinct, pleasing look
-        var warmth = nWarmth * 0.14f + nColor * 0.08f
-        var tint = nSub * 0.06f
-        var sat = 1.0f + nColor * 0.28f
-        var contrast = 1.0f + nTone * 0.18f
-        var exposure = nTone * 0.08f
-
-        when (style % 6) {
-            1 -> { warmth += 0.06f; sat += 0.08f; contrast += 0.05f } // Vivid / Warm
-            2 -> { warmth -= 0.06f; tint += 0.02f; contrast += 0.04f } // Cool / Fresh
-            3 -> { warmth += 0.04f; sat -= 0.10f; contrast += 0.08f } // Film / Classic
-            4 -> { sat = 0.05f; contrast += 0.12f } // Mono / B&W
-            5 -> { warmth += 0.03f; sat += 0.12f; exposure += 0.03f } // Bright / Glow
-        }
-
-        if (warmth == 0f && tint == 0f && sat == 1f && contrast == 1f && exposure == 0f) return
+        // Saturation axis: -1.5 -> near monochrome, 0 -> neutral, +1.5 -> rich vivid
+        val satFactor = (1.0f + nSat * 0.65f).coerceIn(0.0f, 2.1f)
+        // Subtle warmth tint along positive saturation so Lumo Color feels filmic
+        val warmth = nSat * 0.035f
 
         var i = 0
         val len = lut.size - 2
         while (i < len) {
-            var r = lut[i]
-            var g = lut[i + 1]
-            var b = lut[i + 2]
+            var r = lut[i].coerceIn(0f, 1f)
+            var g = lut[i + 1].coerceIn(0f, 1f)
+            var b = lut[i + 2].coerceIn(0f, 1f)
 
-            // Exposure + contrast around midpoint 0.5
-            r = (r - 0.5f) * contrast + 0.5f + exposure
-            g = (g - 0.5f) * contrast + 0.5f + exposure
-            b = (b - 0.5f) * contrast + 0.5f + exposure
+            // Smooth gamma curve for tone/brightness
+            if (nTone != 0f) {
+                r = Math.pow(r.toDouble(), gamma.toDouble()).toFloat()
+                g = Math.pow(g.toDouble(), gamma.toDouble()).toFloat()
+                b = Math.pow(b.toDouble(), gamma.toDouble()).toFloat()
+                r = (r - 0.5f) * contrastFactor + 0.5f + exposureOffset * 0.35f
+                g = (g - 0.5f) * contrastFactor + 0.5f + exposureOffset * 0.35f
+                b = (b - 0.5f) * contrastFactor + 0.5f + exposureOffset * 0.35f
+            }
 
             // Saturation
-            val luma = 0.2126f * r + 0.7152f * g + 0.0722f * b
-            r = luma + (r - luma) * sat
-            g = luma + (g - luma) * sat
-            b = luma + (b - luma) * sat
+            if (nSat != 0f) {
+                val luma = 0.2126f * r + 0.7152f * g + 0.0722f * b
+                r = luma + (r - luma) * satFactor
+                g = luma + (g - luma) * satFactor
+                b = luma + (b - luma) * satFactor
 
-            // Warmth & tint (soft-weighted toward midtones so blacks/whites stay clean)
-            val midWeight = (1f - kotlin.math.abs(2f * luma.coerceIn(0f, 1f) - 1f)).coerceIn(0.2f, 1f)
-            r += warmth * midWeight
-            g += tint * midWeight
-            b -= warmth * midWeight
+                val midWeight = (1f - kotlin.math.abs(2f * luma.coerceIn(0f, 1f) - 1f)).coerceIn(0.15f, 1f)
+                r += warmth * midWeight
+                b -= warmth * midWeight
+            }
 
             lut[i] = r.coerceIn(0f, 1f)
             lut[i + 1] = g.coerceIn(0f, 1f)
