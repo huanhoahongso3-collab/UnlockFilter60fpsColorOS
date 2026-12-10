@@ -682,8 +682,8 @@ class MainHook : IXposedHookLoadPackage {
                     classLoader = classLoader,
                     name = AI_GUIDE_FEATURE,
                     key = AI_GUIDE_FEATURE,
-                    range = "",
-                    defaultVal = "",
+                    range = "[on,off]",
+                    defaultVal = "0",
                     entryType = FILTER_ENTRY_TYPE,
                     valueType = "string"
                 )
