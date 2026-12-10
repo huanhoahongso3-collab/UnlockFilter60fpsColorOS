@@ -759,12 +759,8 @@ class MainHook : IXposedHookLoadPackage {
             val builder = XposedHelpers.callStaticMethod(featureClass, "newBuilder")
             XposedHelpers.callMethod(builder, "setFeatureNameIndex", strPool.getOrAdd(name))
             XposedHelpers.callMethod(builder, "setFeatureKeyNameIndex", strPool.getOrAdd(key))
-            if (range.isNotEmpty()) {
-                XposedHelpers.callMethod(builder, "setFeatureValueRangeIndex", strPool.getOrAdd(range))
-            }
-            if (defaultVal.isNotEmpty()) {
-                XposedHelpers.callMethod(builder, "setFeatureDefaultValueIndex", strPool.getOrAdd(defaultVal))
-            }
+            XposedHelpers.callMethod(builder, "setFeatureValueRangeIndex", strPool.getOrAdd(range))
+            XposedHelpers.callMethod(builder, "setFeatureDefaultValueIndex", strPool.getOrAdd(defaultVal))
             XposedHelpers.callMethod(builder, "setEntryTypeIndex", strPool.getOrAdd(entryType))
             XposedHelpers.callMethod(builder, "setFeatureValueTypeIndex", strPool.getOrAdd(valueType))
             XposedHelpers.callMethod(builder, "setGroupConflict", false)
