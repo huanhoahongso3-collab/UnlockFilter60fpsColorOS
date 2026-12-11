@@ -156,21 +156,23 @@ class MainHook : IXposedHookLoadPackage {
         val resetFilter: String?,
         val onFilterSelected: String?,
         val onFeatureConflict: String?,
-        val getFeatureValue: String?
+        val getFeatureValue: String?,
+        val cameraConfigClass: String?
     )
 
     override fun handleLoadPackage(lpparam: XC_LoadPackage.LoadPackageParam) {
         if (lpparam.packageName != TARGET_PKG) return
 
         val classLoader = lpparam.classLoader
+        val resolved = resolveWithCache(lpparam)
+
         hookOplusCameraConfig(classLoader)
-        hookCameraConfigBoolean(classLoader)
+        hookCameraConfigBoolean(classLoader, resolved?.cameraConfigClass)
         hookPaletteSeekbarColors(classLoader)
         hookCombineLutHelper(classLoader)
         hookOplusAICompositionHelper(classLoader)
         hookProtobufFeatureTable(classLoader)
 
-        val resolved = resolveWithCache(lpparam)
         if (resolved != null) {
             hookResolvedFilterPresenter(resolved, classLoader)
         } else {
@@ -257,9 +259,14 @@ class MainHook : IXposedHookLoadPackage {
         }
     }
 
-    private fun hookCameraConfigBoolean(classLoader: ClassLoader) {
+    private fun hookCameraConfigBoolean(classLoader: ClassLoader, dexKitClassName: String? = null) {
         runCatching {
-            val configClass = XposedHelpers.findClass(CAMERA_CONFIG_CLASS, classLoader)
+            val configClass = XposedHelpers.findClassIfExists(CAMERA_CONFIG_CLASS, classLoader)
+                ?: dexKitClassName?.let { XposedHelpers.findClassIfExists(it, classLoader) }
+                ?: run {
+                    XposedBridge.log("[$TAG] CameraConfig class not found")
+                    return
+                }
             val hook = object : XC_MethodHook() {
                 override fun beforeHookedMethod(param: MethodHookParam) {
                     val key = param.args.firstOrNull() as? String ?: return
@@ -280,7 +287,7 @@ class MainHook : IXposedHookLoadPackage {
                     count++
                 }
             }
-            XposedBridge.log("[$TAG] Hooked $count CameraConfig boolean methods (incl. d(String, boolean, boolean))")
+            XposedBridge.log("[$TAG] Hooked $count ${configClass.simpleName} boolean methods (incl. d(String, boolean, boolean))")
         }.onFailure {
             XposedBridge.log("[$TAG] Failed to hook CameraConfig boolean methods: ${it.message}")
         }
@@ -937,7 +944,7 @@ class MainHook : IXposedHookLoadPackage {
         val cacheFile = runCatching {
             val dataDir = lpparam.appInfo?.dataDir
             if (!dataDir.isNullOrBlank()) {
-                File(File(dataDir, "cache"), "unlock_filter_60fps_dexkit_v1.properties")
+                File(File(dataDir, "cache"), "unlock_filter_60fps_dexkit_v2.properties")
             } else null
         }.getOrNull()
 
@@ -951,7 +958,8 @@ class MainHook : IXposedHookLoadPackage {
                         resetFilter = props.getProperty("resetFilter")?.ifBlank { null },
                         onFilterSelected = props.getProperty("onSelected")?.ifBlank { null },
                         onFeatureConflict = props.getProperty("onConflict")?.ifBlank { null },
-                        getFeatureValue = props.getProperty("getFeature")?.ifBlank { null }
+                        getFeatureValue = props.getProperty("getFeature")?.ifBlank { null },
+                        cameraConfigClass = props.getProperty("cameraConfigClass")?.ifBlank { null }
                     )
                     if (cached.checkVideoFilterReset != null) {
                         XposedBridge.log("[$TAG] Loaded DexKit cache: $cached")
@@ -972,6 +980,7 @@ class MainHook : IXposedHookLoadPackage {
                     setProperty("onSelected", fresh.onFilterSelected.orEmpty())
                     setProperty("onConflict", fresh.onFeatureConflict.orEmpty())
                     setProperty("getFeature", fresh.getFeatureValue.orEmpty())
+                    setProperty("cameraConfigClass", fresh.cameraConfigClass.orEmpty())
                 }
                 FileOutputStream(cacheFile).use { props.store(it, "UnlockFilter60fpsColorOS DexKit cache") }
             }
@@ -983,6 +992,16 @@ class MainHook : IXposedHookLoadPackage {
         return runCatching {
             System.loadLibrary("dexkit")
             DexKitBridge.create(apkPath).use { bridge ->
+                val cameraConfigMethod = bridge.findMethod {
+                    matcher {
+                        returnType = "boolean"
+                        usingStrings = listOf("com.oplus.3d.lut.support")
+                    }
+                }.firstOrNull { m ->
+                    val params = m.paramTypeNames
+                    params.isNotEmpty() && params[0] == "java.lang.String"
+                }
+
                 val checkResetMethod = bridge.findMethod {
                     matcher {
                         returnType = "void"
@@ -994,11 +1013,34 @@ class MainHook : IXposedHookLoadPackage {
                             VIDEO_RETENTION_FILTER
                         )
                     }
-                }.firstOrNull()
+                }.firstOrNull() ?: bridge.findMethod {
+                    matcher {
+                        returnType = "void"
+                        paramCount = 0
+                        usingStrings = listOf(
+                            VIDEO_SIZE_FEATURE,
+                            VIDEO_FPS_FEATURE,
+                            VIDEO_SIZE_4K
+                        )
+                    }
+                }.firstOrNull { candidate ->
+                    candidate.invokes.any { inv ->
+                        inv.className == candidate.className &&
+                            inv.paramTypeNames == listOf("boolean") &&
+                            inv.returnTypeName == "void"
+                    }
+                }
 
                 if (checkResetMethod == null) {
                     XposedBridge.log("[$TAG] DexKit: checkVideoFilterReset() not found")
-                    return null
+                    return ResolvedHooks(
+                        checkVideoFilterReset = null,
+                        resetFilter = null,
+                        onFilterSelected = null,
+                        onFeatureConflict = null,
+                        getFeatureValue = null,
+                        cameraConfigClass = cameraConfigMethod?.className
+                    )
                 }
 
                 val presenterClassName = checkResetMethod.className
@@ -1019,8 +1061,9 @@ class MainHook : IXposedHookLoadPackage {
                         m.returnTypeName == "void"
                 }
 
+                val pkgPrefix = presenterClassName.substringBeforeLast('.', "")
                 val onSelectedMethod = bridge.findMethod {
-                    searchPackages = listOf(presenterClassName.substringBeforeLast('.', ""))
+                    if (pkgPrefix.isNotEmpty()) searchPackages = listOf(pkgPrefix)
                     matcher {
                         declaredClass = presenterClassName
                         returnType = "void"
@@ -1031,10 +1074,21 @@ class MainHook : IXposedHookLoadPackage {
                             VIDEO_RETENTION_FILTER
                         )
                     }
+                }.firstOrNull() ?: bridge.findMethod {
+                    if (pkgPrefix.isNotEmpty()) searchPackages = listOf(pkgPrefix)
+                    matcher {
+                        declaredClass = presenterClassName
+                        returnType = "void"
+                        paramTypes = listOf("int")
+                        usingStrings = listOf(
+                            VIDEO_FPS_FEATURE,
+                            VIDEO_SIZE_4K
+                        )
+                    }
                 }.firstOrNull()
 
                 val onConflictMethod = bridge.findMethod {
-                    searchPackages = listOf(presenterClassName.substringBeforeLast('.', ""))
+                    if (pkgPrefix.isNotEmpty()) searchPackages = listOf(pkgPrefix)
                     matcher {
                         declaredClass = presenterClassName
                         returnType = "void"
@@ -1047,7 +1101,8 @@ class MainHook : IXposedHookLoadPackage {
                     resetFilter = resetFilterMethod?.descriptor,
                     onFilterSelected = onSelectedMethod?.descriptor,
                     onFeatureConflict = onConflictMethod?.descriptor,
-                    getFeatureValue = getFeatureMethod?.descriptor
+                    getFeatureValue = getFeatureMethod?.descriptor,
+                    cameraConfigClass = cameraConfigMethod?.className
                 )
                 XposedBridge.log("[$TAG] DexKit resolved: $resolved")
                 resolved
@@ -1335,6 +1390,9 @@ class MainHook : IXposedHookLoadPackage {
         strPool: StrPoolHelper,
         classLoader: ClassLoader
     ): Boolean {
+        if (XposedHelpers.findClassIfExists(AI_COMPOSITION_HELPER_CLASS, classLoader) == null) {
+            return false
+        }
         val photoModeTable = modeTables[MODE_PHOTO] ?: return false
         val photoModeBuilder = XposedHelpers.callMethod(photoModeTable, "toBuilder") ?: return false
 
