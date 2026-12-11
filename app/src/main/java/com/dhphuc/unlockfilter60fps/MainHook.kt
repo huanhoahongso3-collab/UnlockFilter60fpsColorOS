@@ -733,29 +733,28 @@ class MainHook : IXposedHookLoadPackage {
                                 XposedBridge.log("[$TAG] AI tracker IMU sample (len=${imu.size}): ${imu.take(9).joinToString(",")}")
                             }
                             if (imu != null && prevImu != null && imu.size == prevImu.size) {
-                                // Estimate angular delta in radians to shift the tracked guide point smoothly
+                                // RotationSampleBuffer stores Android getQuaternionFromVector output: [w, x, y, z]
                                 val focalPx = (kotlin.math.max(w, h) * 0.85f) * aiTrackZoom
                                 var dYaw = 0f
                                 var dPitch = 0f
                                 when {
                                     imu.size == 4 -> {
-                                        // Quaternion [x, y, z, w] -> approximate small-angle delta
-                                        val dx = imu[0] - prevImu[0]
-                                        val dy = imu[1] - prevImu[1]
-                                        dPitch = dx * 2.0f
-                                        dYaw = dy * 2.0f
+                                        // Relative rotation in device-local frame: q_delta = conj(prev) * curr
+                                        val w1 = prevImu[0]; val x1 = prevImu[1]; val y1 = prevImu[2]; val z1 = prevImu[3]
+                                        val w2 = imu[0]; val x2 = imu[1]; val y2 = imu[2]; val z2 = imu[3]
+                                        val dxLocal = w1 * x2 - x1 * w2 - y1 * z2 + z1 * y2
+                                        val dyLocal = w1 * y2 + x1 * z2 - y1 * w2 - z1 * x2
+                                        dPitch = dxLocal * 2.0f
+                                        dYaw = dyLocal * 2.0f
                                     }
                                     imu.size >= 9 -> {
-                                        // 3x3 rotation matrix -> use forward vector delta (col 2)
                                         dYaw = imu[2] - prevImu[2]
                                         dPitch = imu[5] - prevImu[5]
                                     }
                                     imu.size >= 3 -> {
-                                        // 3-axis Euler or gyro
                                         val dtSec = if (aiLastTs > 0L && ts > aiLastTs) {
                                             ((ts - aiLastTs) / 1_000_000_000.0).toFloat().coerceIn(0.001f, 0.2f)
                                         } else 0.033f
-                                        // If values look like angles (small delta), use direct diff; if rates, integrate
                                         val d0 = imu[0] - prevImu[0]
                                         val d1 = imu[1] - prevImu[1]
                                         if (kotlin.math.abs(d0) < 0.5f && kotlin.math.abs(d1) < 0.5f) {
@@ -767,8 +766,10 @@ class MainHook : IXposedHookLoadPackage {
                                         }
                                     }
                                 }
-                                aiTrackX = (aiTrackX - dYaw * focalPx).coerceIn(0f, w.toFloat())
-                                aiTrackY = (aiTrackY + dPitch * focalPx).coerceIn(0f, h.toFloat())
+                                // Pan right (dyLocal < 0) -> target on screen moves left (x decreases)
+                                // Tilt up (dxLocal < 0) -> target on screen moves down (y increases)
+                                aiTrackX = (aiTrackX + dYaw * focalPx).coerceIn(0f, w.toFloat())
+                                aiTrackY = (aiTrackY - dPitch * focalPx).coerceIn(0f, h.toFloat())
                             }
                             aiLastImu = imu?.copyOf()
                             aiLastTs = ts
