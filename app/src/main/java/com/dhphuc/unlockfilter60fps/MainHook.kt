@@ -94,9 +94,9 @@ class MainHook : IXposedHookLoadPackage {
 
         // VendorTags injected into oplus_camera_config (Color Palette / LUT + Offline AI Composition)
         private val VENDOR_TAG_OVERRIDES = listOf(
-            // Color Palette / LUT Color
+            // Color Palette / LUT Color (keep palette.capture.enable=0 to prevent APS libBasicTonePhoto.so freeLutCPU() SIGABRT on session reinit)
             VendorTagOverride("com.oplus.feature.color.palette.support", "Byte", "1", "1"),
-            VendorTagOverride("com.oplus.palette.capture.enable", "Byte", "1", "1"),
+            VendorTagOverride("com.oplus.palette.capture.enable", "Byte", "1", "0"),
             VendorTagOverride("com.oplus.3d.lut.support", "Byte", "1", "1"),
             VendorTagOverride("com.oplus.camera.preview.hdr.transform.lut.video.support", "Byte", "1", "1"),
             // Offline Local AI Composition (cloud inspiration explicitly disabled; ai_capture_guide omitted due to ColorOS 17 BaseMode.e1 recursion)
@@ -109,7 +109,7 @@ class MainHook : IXposedHookLoadPackage {
 
         private val BOOLEAN_CONFIG_OVERRIDES = mapOf(
             "com.oplus.feature.color.palette.support" to true,
-            "com.oplus.palette.capture.enable" to true,
+            "com.oplus.palette.capture.enable" to false,
             "com.oplus.3d.lut.support" to true,
             "com.oplus.camera.preview.hdr.transform.lut.video.support" to true,
             "com.oplus.auto.composition.enable" to true,
@@ -803,7 +803,7 @@ class MainHook : IXposedHookLoadPackage {
         var subjY = 0.46f
         var spread = 0.28f
 
-        if (buf != null) {
+        if (buf != null && !buf.isClosed) {
             runCatching {
                 val hwBmp = Bitmap.wrapHardwareBuffer(buf, null)
                 if (hwBmp != null) {
