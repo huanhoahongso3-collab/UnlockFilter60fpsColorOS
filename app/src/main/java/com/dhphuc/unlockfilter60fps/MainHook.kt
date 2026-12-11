@@ -1,5 +1,7 @@
 package com.dhphuc.unlockfilter60fps
 
+import android.graphics.Bitmap
+import android.hardware.HardwareBuffer
 import de.robv.android.xposed.IXposedHookLoadPackage
 import de.robv.android.xposed.XC_MethodHook
 import de.robv.android.xposed.XposedBridge
@@ -42,6 +44,10 @@ class MainHook : IXposedHookLoadPackage {
             "com.oplus.ocs.camera.ipuapi.process.filter.palette.PaletteColorRecipe"
         private const val COMBINE_LUT_HELPER_CLASS =
             "com.oplus.ocs.camera.CombineLutHelper"
+        private const val AI_COMPOSITION_HELPER_CLASS =
+            "com.oplus.ocs.camera.OplusAICompositionHelper"
+        private const val AI_COMPOSITION_CALLBACK_CLASS =
+            "com.oplus.ocs.camera.OplusAICompositionHelper\$CompositionStreamCallback"
 
         private const val MODE_VIDEO = "video_mode"
         private const val MODE_PHOTO = "photo_mode"
@@ -119,6 +125,16 @@ class MainHook : IXposedHookLoadPackage {
         @Volatile private var cachedBaseLut: FloatArray? = null
         @Volatile private var cachedBaseLutSize: Int = 17
         @Volatile private var cachedBaseLutKey: String? = null
+
+        private val aiCompLock = Any()
+        @Volatile private var aiTrackX: Float = 0f
+        @Volatile private var aiTrackY: Float = 0f
+        @Volatile private var aiTrackW: Int = 1080
+        @Volatile private var aiTrackH: Int = 1440
+        @Volatile private var aiTrackZoom: Float = 1f
+        @Volatile private var aiLastImu: FloatArray? = null
+        @Volatile private var aiLastTs: Long = 0L
+        @Volatile private var aiImuLogged: Boolean = false
     }
 
     private data class VendorTagOverride(
@@ -151,6 +167,7 @@ class MainHook : IXposedHookLoadPackage {
         hookCameraConfigBoolean(classLoader)
         hookPaletteSeekbarColors(classLoader)
         hookCombineLutHelper(classLoader)
+        hookOplusAICompositionHelper(classLoader)
         hookProtobufFeatureTable(classLoader)
 
         val resolved = resolveWithCache(lpparam)
@@ -588,6 +605,326 @@ class MainHook : IXposedHookLoadPackage {
             lut[i + 2] = b.coerceIn(0f, 1f)
             i += 3
         }
+    }
+
+    private fun hookOplusAICompositionHelper(classLoader: ClassLoader) {
+        runCatching {
+            val helperClass = XposedHelpers.findClass(AI_COMPOSITION_HELPER_CLASS, classLoader)
+            val callbackClass = XposedHelpers.findClass(AI_COMPOSITION_CALLBACK_CLASS, classLoader)
+
+            val noOpHook = object : XC_MethodHook() {
+                override fun beforeHookedMethod(param: MethodHookParam) {
+                    param.result = null
+                }
+            }
+            XposedHelpers.findAndHookMethod(helperClass, "initComposition", noOpHook)
+            XposedHelpers.findAndHookMethod(helperClass, "initTracker", String::class.java, noOpHook)
+            XposedHelpers.findAndHookMethod(helperClass, "setDumpEnabled", Boolean::class.javaPrimitiveType, noOpHook)
+            XposedHelpers.findAndHookMethod(helperClass, "setUseGyro", Boolean::class.javaPrimitiveType, noOpHook)
+
+            val resetHook = object : XC_MethodHook() {
+                override fun beforeHookedMethod(param: MethodHookParam) {
+                    synchronized(aiCompLock) {
+                        aiLastImu = null
+                        aiLastTs = 0L
+                    }
+                    param.result = null
+                }
+            }
+            XposedHelpers.findAndHookMethod(helperClass, "reset", resetHook)
+            XposedHelpers.findAndHookMethod(helperClass, "release", resetHook)
+
+            XposedHelpers.findAndHookMethod(
+                helperClass,
+                "runComposition",
+                HardwareBuffer::class.java,
+                object : XC_MethodHook() {
+                    override fun beforeHookedMethod(param: MethodHookParam) {
+                        val buf = param.args[0] as? HardwareBuffer
+                        val json = computeOfflineCompositionJson(buf)
+                        XposedBridge.log("[$TAG] OplusAICompositionHelper.runComposition -> $json")
+                        param.result = json
+                    }
+                }
+            )
+
+            XposedHelpers.findAndHookMethod(
+                helperClass,
+                "runCompositionStreaming",
+                HardwareBuffer::class.java,
+                callbackClass,
+                object : XC_MethodHook() {
+                    override fun beforeHookedMethod(param: MethodHookParam) {
+                        val buf = param.args[0] as? HardwareBuffer
+                        val cb = param.args[1]
+                        if (cb == null) {
+                            param.result = false
+                            return
+                        }
+                        val json = computeOfflineCompositionJson(buf)
+                        XposedBridge.log("[$TAG] OplusAICompositionHelper.runCompositionStreaming -> $json")
+                        runCatching {
+                            XposedHelpers.callMethod(cb, "onEvent", 1, json)
+                            XposedHelpers.callMethod(cb, "onEvent", 2, json)
+                        }.onFailure { err ->
+                            XposedBridge.log("[$TAG] CompositionStreamCallback.onEvent error: ${err.message}")
+                        }
+                        param.result = true
+                    }
+                }
+            )
+
+            XposedHelpers.findAndHookMethod(
+                helperClass,
+                "initializeTracker",
+                HardwareBuffer::class.java,
+                Int::class.javaPrimitiveType,
+                Int::class.javaPrimitiveType,
+                FloatArray::class.java,
+                FloatArray::class.java,
+                FloatArray::class.java,
+                Float::class.javaPrimitiveType,
+                Long::class.javaPrimitiveType,
+                object : XC_MethodHook() {
+                    override fun beforeHookedMethod(param: MethodHookParam) {
+                        val w = (param.args[1] as? Int ?: 1080).coerceAtLeast(1)
+                        val h = (param.args[2] as? Int ?: 1440).coerceAtLeast(1)
+                        val tx = (param.args[3] as? FloatArray)?.firstOrNull() ?: (w * 0.5f)
+                        val ty = (param.args[4] as? FloatArray)?.firstOrNull() ?: (h * 0.5f)
+                        val imu = param.args[5] as? FloatArray
+                        val zoom = (param.args[6] as? Float ?: 1f).coerceAtLeast(0.5f)
+                        val ts = param.args[7] as? Long ?: 0L
+
+                        synchronized(aiCompLock) {
+                            aiTrackW = w
+                            aiTrackH = h
+                            aiTrackX = tx
+                            aiTrackY = ty
+                            aiTrackZoom = zoom
+                            aiLastImu = imu?.copyOf()
+                            aiLastTs = ts
+                            aiImuLogged = false
+                        }
+                        XposedBridge.log("[$TAG] OplusAICompositionHelper.initializeTracker: w=$w h=$h target=($tx,$ty) zoom=$zoom imuLen=${imu?.size}")
+                        param.result = true
+                    }
+                }
+            )
+
+            XposedHelpers.findAndHookMethod(
+                helperClass,
+                "track",
+                HardwareBuffer::class.java,
+                Int::class.javaPrimitiveType,
+                Int::class.javaPrimitiveType,
+                FloatArray::class.java,
+                Long::class.javaPrimitiveType,
+                object : XC_MethodHook() {
+                    override fun beforeHookedMethod(param: MethodHookParam) {
+                        val w = (param.args[1] as? Int ?: aiTrackW).coerceAtLeast(1)
+                        val h = (param.args[2] as? Int ?: aiTrackH).coerceAtLeast(1)
+                        val imu = param.args[3] as? FloatArray
+                        val ts = param.args[4] as? Long ?: 0L
+
+                        val result = synchronized(aiCompLock) {
+                            val prevImu = aiLastImu
+                            if (!aiImuLogged && imu != null) {
+                                aiImuLogged = true
+                                XposedBridge.log("[$TAG] AI tracker IMU sample (len=${imu.size}): ${imu.take(9).joinToString(",")}")
+                            }
+                            if (imu != null && prevImu != null && imu.size == prevImu.size) {
+                                // Estimate angular delta in radians to shift the tracked guide point smoothly
+                                val focalPx = (kotlin.math.max(w, h) * 0.85f) * aiTrackZoom
+                                var dYaw = 0f
+                                var dPitch = 0f
+                                when {
+                                    imu.size == 4 -> {
+                                        // Quaternion [x, y, z, w] -> approximate small-angle delta
+                                        val dx = imu[0] - prevImu[0]
+                                        val dy = imu[1] - prevImu[1]
+                                        dPitch = dx * 2.0f
+                                        dYaw = dy * 2.0f
+                                    }
+                                    imu.size >= 9 -> {
+                                        // 3x3 rotation matrix -> use forward vector delta (col 2)
+                                        dYaw = imu[2] - prevImu[2]
+                                        dPitch = imu[5] - prevImu[5]
+                                    }
+                                    imu.size >= 3 -> {
+                                        // 3-axis Euler or gyro
+                                        val dtSec = if (aiLastTs > 0L && ts > aiLastTs) {
+                                            ((ts - aiLastTs) / 1_000_000_000.0).toFloat().coerceIn(0.001f, 0.2f)
+                                        } else 0.033f
+                                        // If values look like angles (small delta), use direct diff; if rates, integrate
+                                        val d0 = imu[0] - prevImu[0]
+                                        val d1 = imu[1] - prevImu[1]
+                                        if (kotlin.math.abs(d0) < 0.5f && kotlin.math.abs(d1) < 0.5f) {
+                                            dPitch = d0
+                                            dYaw = d1
+                                        } else {
+                                            dPitch = imu[0] * dtSec
+                                            dYaw = imu[1] * dtSec
+                                        }
+                                    }
+                                }
+                                aiTrackX = (aiTrackX - dYaw * focalPx).coerceIn(0f, w.toFloat())
+                                aiTrackY = (aiTrackY + dPitch * focalPx).coerceIn(0f, h.toFloat())
+                            }
+                            aiLastImu = imu?.copyOf()
+                            aiLastTs = ts
+                            floatArrayOf(aiTrackX, aiTrackY, 1.0f, 0.0f)
+                        }
+                        param.result = result
+                    }
+                }
+            )
+
+            XposedBridge.log("[$TAG] Hooked OplusAICompositionHelper -> offline saliency composition + IMU tracker")
+        }.onFailure {
+            XposedBridge.log("[$TAG] Failed to hook OplusAICompositionHelper: ${it.message}")
+        }
+    }
+
+    private fun computeOfflineCompositionJson(buf: HardwareBuffer?): String {
+        val w = (buf?.width ?: 1080).coerceAtLeast(64)
+        val h = (buf?.height ?: 1440).coerceAtLeast(64)
+
+        // Default subject centroid slightly off-center if HardwareBuffer isn't CPU-readable
+        var subjX = 0.52f
+        var subjY = 0.46f
+        var spread = 0.28f
+
+        if (buf != null) {
+            runCatching {
+                val hwBmp = Bitmap.wrapHardwareBuffer(buf, null)
+                if (hwBmp != null) {
+                    val swBmp = hwBmp.copy(Bitmap.Config.ARGB_8888, false)
+                    hwBmp.recycle()
+                    if (swBmp != null) {
+                        val gw = 64
+                        val gh = (64f * h / w).toInt().coerceIn(36, 96)
+                        val small = Bitmap.createScaledBitmap(swBmp, gw, gh, true)
+                        swBmp.recycle()
+
+                        val pixels = IntArray(gw * gh)
+                        small.getPixels(pixels, 0, gw, 0, 0, gw, gh)
+                        small.recycle()
+
+                        val luma = FloatArray(gw * gh)
+                        var sumR = 0f
+                        var sumG = 0f
+                        var sumB = 0f
+                        for (idx in pixels.indices) {
+                            val c = pixels[idx]
+                            val r = ((c shr 16) and 0xFF) / 255f
+                            val g = ((c shr 8) and 0xFF) / 255f
+                            val b = (c and 0xFF) / 255f
+                            luma[idx] = 0.299f * r + 0.587f * g + 0.114f * b
+                            sumR += r
+                            sumG += g
+                            sumB += b
+                        }
+                        val invN = 1f / pixels.size
+                        val avgR = sumR * invN
+                        val avgG = sumG * invN
+                        val avgB = sumB * invN
+
+                        var totalW = 0f
+                        var wx = 0f
+                        var wy = 0f
+                        var wx2 = 0f
+                        var wy2 = 0f
+                        for (y in 1 until gh - 1) {
+                            val row = y * gw
+                            val ny = y.toFloat() / gh
+                            for (x in 1 until gw - 1) {
+                                val i = row + x
+                                val nx = x.toFloat() / gw
+                                val gx = kotlin.math.abs(luma[i + 1] - luma[i - 1])
+                                val gy = kotlin.math.abs(luma[i + gw] - luma[i - gw])
+                                val edge = gx + gy
+
+                                val c = pixels[i]
+                                val r = ((c shr 16) and 0xFF) / 255f
+                                val g = ((c shr 8) and 0xFF) / 255f
+                                val b = (c and 0xFF) / 255f
+                                val colorDist = kotlin.math.abs(r - avgR) +
+                                    kotlin.math.abs(g - avgG) +
+                                    kotlin.math.abs(b - avgB)
+
+                                // Mild center bias so edges/vignette don't dominate
+                                val dxC = nx - 0.5f
+                                val dyC = ny - 0.5f
+                                val centerPrior = (1f - 0.6f * (dxC * dxC + dyC * dyC)).coerceAtLeast(0.4f)
+                                val weight = (edge * 1.8f + colorDist * 0.7f) * centerPrior
+                                if (weight > 0.12f) {
+                                    totalW += weight
+                                    wx += nx * weight
+                                    wy += ny * weight
+                                    wx2 += nx * nx * weight
+                                    wy2 += ny * ny * weight
+                                }
+                            }
+                        }
+                        if (totalW > 1f) {
+                            subjX = (wx / totalW).coerceIn(0.18f, 0.82f)
+                            subjY = (wy / totalW).coerceIn(0.18f, 0.82f)
+                            val varX = (wx2 / totalW - subjX * subjX).coerceAtLeast(0.01f)
+                            val varY = (wy2 / totalW - subjY * subjY).coerceAtLeast(0.01f)
+                            spread = kotlin.math.sqrt(varX + varY).coerceIn(0.16f, 0.42f)
+                        }
+                    }
+                }
+            }
+        }
+
+        // Compute primary Rule-of-Thirds crop around the salient subject
+        // Zoom chosen from subject spread (always >= 1.25f and <= 2.4f as required by wb/t)
+        val zoom1 = (0.52f / spread).coerceIn(1.35f, 2.25f)
+        val cropW1 = (w / zoom1).toInt().coerceIn(w / 3, (w * 0.82f).toInt())
+        val cropH1 = (h / zoom1).toInt().coerceIn(h / 3, (h * 0.82f).toInt())
+
+        // Place subject on nearest Rule-of-Thirds intersection (1/3 or 2/3) inside the crop
+        val targetThirdX = if (subjX < 0.5f) 0.36f else 0.64f
+        val targetThirdY = if (subjY < 0.5f) 0.38f else 0.62f
+        val left1 = (subjX * w - targetThirdX * cropW1).toInt().coerceIn(0, (w - cropW1).coerceAtLeast(0))
+        val top1 = (subjY * h - targetThirdY * cropH1).toInt().coerceIn(0, (h - cropH1).coerceAtLeast(0))
+
+        // Secondary balanced centered crop at slightly tighter zoom
+        val zoom2 = (zoom1 * 1.15f).coerceIn(1.5f, 2.5f)
+        val cropW2 = (w / zoom2).toInt().coerceIn(w / 3, (w * 0.80f).toInt())
+        val cropH2 = (h / zoom2).toInt().coerceIn(h / 3, (h * 0.80f).toInt())
+        val left2 = (subjX * w - 0.5f * cropW2).toInt().coerceIn(0, (w - cropW2).coerceAtLeast(0))
+        val top2 = (subjY * h - 0.45f * cropH2).toInt().coerceIn(0, (h - cropH2).coerceAtLeast(0))
+
+        fun cropObj(zoom: Float, l: Int, t: Int, cw: Int, ch: Int, title: String, desc: String): JSONObject {
+            return JSONObject().apply {
+                put("zoom", zoom.toDouble())
+                put("confidenceLevel", 1)
+                put("version", "2.0")
+                put("srcCrop", JSONArray().apply {
+                    put(l)
+                    put(t)
+                    put(l + cw)
+                    put(t + ch)
+                })
+                put("compositionDesc", JSONObject().apply {
+                    put("title", title)
+                    put("desc1", desc)
+                    put("desc2", "")
+                    put("desc3", "")
+                })
+            }
+        }
+
+        val crops = JSONArray().apply {
+            put(cropObj(zoom1, left1, top1, cropW1, cropH1, "Rule of Thirds", "Align subject with guide point"))
+            put(cropObj(zoom2, left2, top2, cropW2, cropH2, "Balanced Frame", "Center subject cleanly"))
+        }
+        return JSONObject().apply {
+            put("outputNum", crops.length())
+            put("crops", crops)
+        }.toString()
     }
 
     private fun resolveWithCache(lpparam: XC_LoadPackage.LoadPackageParam): ResolvedHooks? {

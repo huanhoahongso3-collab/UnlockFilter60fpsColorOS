@@ -11,8 +11,8 @@ android {
         applicationId = "com.dhphuc.unlockfilter60fps"
         minSdk = 29
         targetSdk = 35
-        versionCode = 14
-        versionName = "1.2.8-dev"
+        versionCode = 15
+        versionName = "1.2.9-dev"
 
         ndk {
             abiFilters += listOf("arm64-v8a")
