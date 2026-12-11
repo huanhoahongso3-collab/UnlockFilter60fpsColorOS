@@ -1,5 +1,6 @@
 package com.dhphuc.unlockfilter60fps
 
+import android.content.Context
 import android.graphics.Bitmap
 import android.hardware.HardwareBuffer
 import de.robv.android.xposed.IXposedHookLoadPackage
@@ -162,7 +163,8 @@ class MainHook : IXposedHookLoadPackage {
         val onFilterSelected: String?,
         val onFeatureConflict: String?,
         val getFeatureValue: String?,
-        val cameraConfigClass: String?
+        val cameraConfigClass: String?,
+        val lutPersistenceClass: String?
     )
 
     override fun handleLoadPackage(lpparam: XC_LoadPackage.LoadPackageParam) {
@@ -176,6 +178,7 @@ class MainHook : IXposedHookLoadPackage {
         hookPaletteSeekbarColors(classLoader)
         hookCombineLutHelper(classLoader)
         hookOplusAICompositionHelper(classLoader)
+        hookLutListPersistenceManager(classLoader, resolved?.lutPersistenceClass)
         hookProtobufFeatureTable(classLoader)
 
         if (resolved != null) {
@@ -960,6 +963,111 @@ class MainHook : IXposedHookLoadPackage {
         }.toString()
     }
 
+    private fun hookLutListPersistenceManager(classLoader: ClassLoader, clsName: String?) {
+        if (clsName.isNullOrBlank()) return
+        runCatching {
+            val mgrClass = XposedHelpers.findClass(clsName, classLoader)
+            XposedHelpers.findAndHookConstructor(
+                mgrClass,
+                Context::class.java,
+                object : XC_MethodHook() {
+                    override fun afterHookedMethod(param: MethodHookParam) {
+                        val ctx = param.args[0] as? Context ?: return
+                        val instance = param.thisObject ?: return
+                        val lutDir = File(ctx.applicationContext.filesDir, "customize_lut").apply { mkdirs() }
+                        val lutListFile = File(lutDir, "lut_list.json")
+
+                        var dirSet = false
+                        var fileSet = false
+                        for (f in mgrClass.declaredFields) {
+                            if (f.type == File::class.java && !java.lang.reflect.Modifier.isStatic(f.modifiers)) {
+                                f.isAccessible = true
+                                val cur = f.get(instance) as? File
+                                val path = cur?.absolutePath.orEmpty()
+                                if (path.endsWith("lut_list.json")) {
+                                    f.set(instance, lutListFile)
+                                    fileSet = true
+                                } else {
+                                    f.set(instance, lutDir)
+                                    dirSet = true
+                                }
+                            }
+                        }
+                        if (dirSet && fileSet) {
+                            seedDefaultProVideoLuts(lutDir, lutListFile)
+                            XposedBridge.log("[$TAG] Redirected LutListPersistenceManager to ${lutDir.absolutePath}")
+                        }
+                    }
+                }
+            )
+            XposedBridge.log("[$TAG] Hooked LutListPersistenceManager ($clsName)")
+        }.onFailure {
+            XposedBridge.log("[$TAG] Failed to hook LutListPersistenceManager: ${it.message}")
+        }
+    }
+
+    private fun seedDefaultProVideoLuts(lutDir: File, lutListFile: File) {
+        if (lutListFile.exists() && lutListFile.length() > 4L) return
+        runCatching {
+            val presets = listOf(
+                Triple("ProVideo_EtherealGlow", floatArrayOf(1.04f, 0.99f, 0.94f), floatArrayOf(1.12f, 1.06f, 0.03f)),
+                Triple("ProVideo_CloudyAzure", floatArrayOf(0.92f, 1.00f, 1.10f), floatArrayOf(0.95f, 1.08f, -0.02f)),
+                Triple("ProVideo_CloudyAmber", floatArrayOf(1.10f, 1.01f, 0.88f), floatArrayOf(1.08f, 1.10f, 0.01f))
+            )
+            val arr = JSONArray()
+            for ((name, rgbGain, tone) in presets) {
+                val cubeFile = File(lutDir, "$name.cube")
+                if (!cubeFile.exists()) {
+                    writeCubeLut17(cubeFile, name, rgbGain, tone[0], tone[1], tone[2])
+                }
+                arr.put(JSONObject().apply {
+                    put("title", name)
+                    put("filePath", cubeFile.absolutePath)
+                })
+            }
+            lutListFile.writeText(arr.toString())
+        }.onFailure {
+            XposedBridge.log("[$TAG] Failed to seed default Pro Video LUTs: ${it.message}")
+        }
+    }
+
+    private fun writeCubeLut17(
+        outFile: File,
+        title: String,
+        rgbGain: FloatArray,
+        sat: Float,
+        contrast: Float,
+        lift: Float
+    ) {
+        val dim = 17
+        val sb = StringBuilder(dim * dim * dim * 26)
+        sb.append("TITLE \"").append(title).append("\"\n")
+        sb.append("LUT_3D_SIZE ").append(dim).append('\n')
+        sb.append("DOMAIN_MIN 0.0 0.0 0.0\nDOMAIN_MAX 1.0 1.0 1.0\n")
+        val inv = 1f / (dim - 1)
+        for (b in 0 until dim) {
+            val bf = b * inv
+            for (g in 0 until dim) {
+                val gf = g * inv
+                for (r in 0 until dim) {
+                    var rf = r * inv
+                    var g1 = gf
+                    var b1 = bf
+                    // Subtle filmic S-curve + contrast + saturation + tint
+                    rf = ((rf - 0.5f) * contrast + 0.5f + lift) * rgbGain[0]
+                    g1 = ((g1 - 0.5f) * contrast + 0.5f + lift) * rgbGain[1]
+                    b1 = ((b1 - 0.5f) * contrast + 0.5f + lift) * rgbGain[2]
+                    val luma = 0.2126f * rf + 0.7152f * g1 + 0.0722f * b1
+                    rf = (luma + (rf - luma) * sat).coerceIn(0f, 1f)
+                    g1 = (luma + (g1 - luma) * sat).coerceIn(0f, 1f)
+                    b1 = (luma + (b1 - luma) * sat).coerceIn(0f, 1f)
+                    sb.append(String.format(java.util.Locale.US, "%.6f %.6f %.6f\n", rf, g1, b1))
+                }
+            }
+        }
+        outFile.writeText(sb.toString())
+    }
+
     private fun resolveWithCache(lpparam: XC_LoadPackage.LoadPackageParam): ResolvedHooks? {
         val apkPath = lpparam.appInfo?.sourceDir ?: return null
         val apkFile = File(apkPath)
@@ -983,7 +1091,8 @@ class MainHook : IXposedHookLoadPackage {
                         onFilterSelected = props.getProperty("onSelected")?.ifBlank { null },
                         onFeatureConflict = props.getProperty("onConflict")?.ifBlank { null },
                         getFeatureValue = props.getProperty("getFeature")?.ifBlank { null },
-                        cameraConfigClass = props.getProperty("cameraConfigClass")?.ifBlank { null }
+                        cameraConfigClass = props.getProperty("cameraConfigClass")?.ifBlank { null },
+                        lutPersistenceClass = props.getProperty("lutPersistenceClass")?.ifBlank { null }
                     )
                     if (cached.checkVideoFilterReset != null) {
                         XposedBridge.log("[$TAG] Loaded DexKit cache: $cached")
@@ -1005,6 +1114,7 @@ class MainHook : IXposedHookLoadPackage {
                     setProperty("onConflict", fresh.onFeatureConflict.orEmpty())
                     setProperty("getFeature", fresh.getFeatureValue.orEmpty())
                     setProperty("cameraConfigClass", fresh.cameraConfigClass.orEmpty())
+                    setProperty("lutPersistenceClass", fresh.lutPersistenceClass.orEmpty())
                 }
                 FileOutputStream(cacheFile).use { props.store(it, "UnlockFilter60fpsColorOS DexKit cache") }
             }
@@ -1025,6 +1135,15 @@ class MainHook : IXposedHookLoadPackage {
                     val params = m.paramTypeNames
                     params.isNotEmpty() && params[0] == "java.lang.String"
                 }
+
+                val lutPersistenceMethod = bridge.findMethod {
+                    matcher {
+                        usingStrings = listOf(
+                            "/data/vendor/camera_process/customize_lut/",
+                            "lut_list.json"
+                        )
+                    }
+                }.firstOrNull()
 
                 val checkResetMethod = bridge.findMethod {
                     matcher {
@@ -1063,7 +1182,8 @@ class MainHook : IXposedHookLoadPackage {
                         onFilterSelected = null,
                         onFeatureConflict = null,
                         getFeatureValue = null,
-                        cameraConfigClass = cameraConfigMethod?.className
+                        cameraConfigClass = cameraConfigMethod?.className,
+                        lutPersistenceClass = lutPersistenceMethod?.className
                     )
                 }
 
@@ -1126,7 +1246,8 @@ class MainHook : IXposedHookLoadPackage {
                     onFilterSelected = onSelectedMethod?.descriptor,
                     onFeatureConflict = onConflictMethod?.descriptor,
                     getFeatureValue = getFeatureMethod?.descriptor,
-                    cameraConfigClass = cameraConfigMethod?.className
+                    cameraConfigClass = cameraConfigMethod?.className,
+                    lutPersistenceClass = lutPersistenceMethod?.className
                 )
                 XposedBridge.log("[$TAG] DexKit resolved: $resolved")
                 resolved
