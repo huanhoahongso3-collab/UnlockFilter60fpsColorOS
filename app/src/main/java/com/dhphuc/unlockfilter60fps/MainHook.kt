@@ -772,7 +772,8 @@ class MainHook : IXposedHookLoadPackage {
                             }
                             aiLastImu = imu?.copyOf()
                             aiLastTs = ts
-                            floatArrayOf(aiTrackX, aiTrackY, 1.0f, 0.0f)
+                            // index 3 is TrackStatus: CompositionStateMachine.g() treats anything other than 3 or 6 as "track failed"
+                            floatArrayOf(aiTrackX, aiTrackY, 1.0f, 3.0f)
                         }
                         param.result = result
                     }
