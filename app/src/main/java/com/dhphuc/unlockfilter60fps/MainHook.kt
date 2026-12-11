@@ -51,6 +51,7 @@ class MainHook : IXposedHookLoadPackage {
 
         private const val MODE_VIDEO = "video_mode"
         private const val MODE_PHOTO = "photo_mode"
+        private const val MODE_MASTER_VIDEO = "master_video_mode"
         private const val MODE_COMMON_VIDEO = "commonVideo"
         private const val FILTER_FEATURE_NAME = "com.oplus.camera.feature.filter"
         private const val FILTER_FEATURE_KEY = "feature_filter_index"
@@ -62,6 +63,10 @@ class MainHook : IXposedHookLoadPackage {
 
         private const val AI_COMPOSITION_FEATURE = "com.oplus.camera.feature.ai_composition"
         private const val AI_COMPOSITION_KEY = "key_ai_composition"
+
+        private const val LOG_VIDEO_FEATURE = "com.oplus.camera.feature.logvideo"
+        private const val LOG_VIDEO_KEY = "pref_log_video_key"
+        private const val MASTER_VIDEO_FEATURE_LIST_KEY = "com.oplus.camera.master.video.feature.list"
 
         private const val VIDEO_SIZE_FEATURE = "com.oplus.camera.feature.video_size"
         private const val VIDEO_FPS_FEATURE = "com.oplus.configure.video.fps"
@@ -275,19 +280,38 @@ class MainHook : IXposedHookLoadPackage {
                     }
                 }
             }
-            var count = 0
+            var boolCount = 0
+            var intArrCount = 0
+            val intArrayHook = object : XC_MethodHook() {
+                override fun afterHookedMethod(param: MethodHookParam) {
+                    val key = param.args.firstOrNull() as? String ?: return
+                    if (key != MASTER_VIDEO_FEATURE_LIST_KEY) return
+                    val orig = param.result as? IntArray
+                    val out = IntArray(maxOf(orig?.size ?: 0, 12))
+                    if (orig != null) System.arraycopy(orig, 0, out, 0, orig.size)
+                    // 1 = Log Video, 4 = Log LUT preview, 8 = Custom .cube LUT
+                    out[1] = 1
+                    out[4] = 1
+                    out[8] = 1
+                    param.result = out
+                }
+            }
             for (m in configClass.declaredMethods) {
                 val params = m.parameterTypes
-                if (m.returnType == Boolean::class.javaPrimitiveType &&
-                    params.isNotEmpty() &&
+                if (params.isNotEmpty() &&
                     params[0] == String::class.java &&
                     java.lang.reflect.Modifier.isStatic(m.modifiers)
                 ) {
-                    XposedBridge.hookMethod(m, hook)
-                    count++
+                    if (m.returnType == Boolean::class.javaPrimitiveType) {
+                        XposedBridge.hookMethod(m, hook)
+                        boolCount++
+                    } else if (m.returnType == IntArray::class.java) {
+                        XposedBridge.hookMethod(m, intArrayHook)
+                        intArrCount++
+                    }
                 }
             }
-            XposedBridge.log("[$TAG] Hooked $count ${configClass.simpleName} boolean methods (incl. d(String, boolean, boolean))")
+            XposedBridge.log("[$TAG] Hooked $boolCount bool & $intArrCount int[] methods on ${configClass.simpleName}")
         }.onFailure {
             XposedBridge.log("[$TAG] Failed to hook CameraConfig boolean methods: ${it.message}")
         }
@@ -1284,8 +1308,9 @@ class MainHook : IXposedHookLoadPackage {
 
         val videoModified = patchVideoModeFilters(modeTables, strPool, classLoader)
         val photoModified = patchPhotoModeAiComposition(modeTables, strPool, classLoader)
+        val masterModified = patchMasterVideoLogLut(modeTables, strPool, classLoader)
 
-        if (!videoModified && !photoModified) return null
+        if (!videoModified && !photoModified && !masterModified) return null
         return XposedHelpers.callMethod(tableBuilder, "build")
     }
 
@@ -1442,6 +1467,64 @@ class MainHook : IXposedHookLoadPackage {
         if (anyModified) {
             modeTables[MODE_PHOTO] = XposedHelpers.callMethod(photoModeBuilder, "build")
             XposedBridge.log("[$TAG] Added offline AI Composition (key_ai_composition) to photo_mode")
+        }
+        return anyModified
+    }
+
+    private fun patchMasterVideoLogLut(
+        modeTables: MutableMap<String, Any>,
+        strPool: StrPoolHelper,
+        classLoader: ClassLoader
+    ): Boolean {
+        val masterTable = modeTables[MODE_MASTER_VIDEO] ?: return false
+        val masterBuilder = XposedHelpers.callMethod(masterTable, "toBuilder") ?: return false
+
+        @Suppress("UNCHECKED_CAST")
+        val cameraTypeTables = XposedHelpers.callMethod(
+            masterBuilder,
+            "getMutableCameraTypeFeatureTables"
+        ) as? MutableMap<Int, Any> ?: return false
+
+        var anyModified = false
+        for (camName in STANDARD_CAMERAS) {
+            val camIdx = strPool.getOrAdd(camName)
+            val camTable = cameraTypeTables[camIdx] ?: continue
+            val camBuilder = XposedHelpers.callMethod(camTable, "toBuilder") ?: continue
+            val count = XposedHelpers.callMethod(camBuilder, "getFeatureListCount") as Int
+
+            var exists = false
+            for (i in 0 until count) {
+                val feat = XposedHelpers.callMethod(camBuilder, "getFeatureList", i) ?: continue
+                val name = strPool.get(XposedHelpers.callMethod(feat, "getFeatureNameIndex") as Int)
+                val key = strPool.get(XposedHelpers.callMethod(feat, "getFeatureKeyNameIndex") as Int)
+                if (name == LOG_VIDEO_FEATURE && key == LOG_VIDEO_KEY) {
+                    exists = true
+                    break
+                }
+            }
+
+            if (!exists) {
+                val newFeature = buildFeature(
+                    strPool = strPool,
+                    classLoader = classLoader,
+                    name = LOG_VIDEO_FEATURE,
+                    key = LOG_VIDEO_KEY,
+                    range = "[on,off]",
+                    defaultVal = "0",
+                    entryType = FILTER_ENTRY_TYPE,
+                    valueType = "string"
+                )
+                if (newFeature != null) {
+                    XposedHelpers.callMethod(camBuilder, "addFeatureList", newFeature)
+                    cameraTypeTables[camIdx] = XposedHelpers.callMethod(camBuilder, "build")
+                    anyModified = true
+                }
+            }
+        }
+
+        if (anyModified) {
+            modeTables[MODE_MASTER_VIDEO] = XposedHelpers.callMethod(masterBuilder, "build")
+            XposedBridge.log("[$TAG] Added Log Video & LUT (pref_log_video_key) to master_video_mode")
         }
         return anyModified
     }
