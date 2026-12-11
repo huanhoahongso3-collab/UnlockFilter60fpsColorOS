@@ -69,6 +69,15 @@ class MainHook : IXposedHookLoadPackage {
         private const val LOG_VIDEO_KEY = "pref_log_video_key"
         private const val MASTER_VIDEO_FEATURE_LIST_KEY = "com.oplus.camera.master.video.feature.list"
 
+        // getSupportFunction(String) dispatch keys gating Pro/Master Video's quality (resolution/fps)
+        // chooser and Log recording behind hardware-capability maps that unsupported devices lack.
+        private const val MASTER_VIDEO_QUALITY_CHOOSER_KEY = "pref_master_video_size_and_fps"
+        private const val MASTER_VIDEO_LOG_SUPPORT_KEY = "func_master_video_log"
+        private val FORCED_SUPPORT_FUNCTION_KEYS = setOf(
+            MASTER_VIDEO_QUALITY_CHOOSER_KEY,
+            MASTER_VIDEO_LOG_SUPPORT_KEY
+        )
+
         private const val VIDEO_SIZE_FEATURE = "com.oplus.camera.feature.video_size"
         private const val VIDEO_FPS_FEATURE = "com.oplus.configure.video.fps"
         private const val VIDEO_AI_ENHANCE_FEATURE = "com.oplus.camera.feature.ai_enhancement_video"
@@ -164,7 +173,8 @@ class MainHook : IXposedHookLoadPackage {
         val onFeatureConflict: String?,
         val getFeatureValue: String?,
         val cameraConfigClass: String?,
-        val lutPersistenceClass: String?
+        val lutPersistenceClass: String?,
+        val getSupportFunction: String?
     )
 
     override fun handleLoadPackage(lpparam: XC_LoadPackage.LoadPackageParam) {
@@ -1092,7 +1102,8 @@ class MainHook : IXposedHookLoadPackage {
                         onFeatureConflict = props.getProperty("onConflict")?.ifBlank { null },
                         getFeatureValue = props.getProperty("getFeature")?.ifBlank { null },
                         cameraConfigClass = props.getProperty("cameraConfigClass")?.ifBlank { null },
-                        lutPersistenceClass = props.getProperty("lutPersistenceClass")?.ifBlank { null }
+                        lutPersistenceClass = props.getProperty("lutPersistenceClass")?.ifBlank { null },
+                        getSupportFunction = props.getProperty("getSupportFunction")?.ifBlank { null }
                     )
                     if (cached.checkVideoFilterReset != null) {
                         XposedBridge.log("[$TAG] Loaded DexKit cache: $cached")
@@ -1115,6 +1126,7 @@ class MainHook : IXposedHookLoadPackage {
                     setProperty("getFeature", fresh.getFeatureValue.orEmpty())
                     setProperty("cameraConfigClass", fresh.cameraConfigClass.orEmpty())
                     setProperty("lutPersistenceClass", fresh.lutPersistenceClass.orEmpty())
+                    setProperty("getSupportFunction", fresh.getSupportFunction.orEmpty())
                 }
                 FileOutputStream(cacheFile).use { props.store(it, "UnlockFilter60fpsColorOS DexKit cache") }
             }
@@ -1141,6 +1153,19 @@ class MainHook : IXposedHookLoadPackage {
                         usingStrings = listOf(
                             "/data/vendor/camera_process/customize_lut/",
                             "lut_list.json"
+                        )
+                    }
+                }.firstOrNull()
+
+                // Pro/Master Video's single getSupportFunction(String) dispatch gating the
+                // quality (resolution/fps) chooser and Log recording behind device-capability maps.
+                val getSupportFunctionMethod = bridge.findMethod {
+                    matcher {
+                        returnType = "boolean"
+                        paramTypes = listOf("java.lang.String")
+                        usingStrings = listOf(
+                            MASTER_VIDEO_QUALITY_CHOOSER_KEY,
+                            MASTER_VIDEO_LOG_SUPPORT_KEY
                         )
                     }
                 }.firstOrNull()
@@ -1183,7 +1208,8 @@ class MainHook : IXposedHookLoadPackage {
                         onFeatureConflict = null,
                         getFeatureValue = null,
                         cameraConfigClass = cameraConfigMethod?.className,
-                        lutPersistenceClass = lutPersistenceMethod?.className
+                        lutPersistenceClass = lutPersistenceMethod?.className,
+                        getSupportFunction = getSupportFunctionMethod?.descriptor
                     )
                 }
 
@@ -1247,7 +1273,8 @@ class MainHook : IXposedHookLoadPackage {
                     onFeatureConflict = onConflictMethod?.descriptor,
                     getFeatureValue = getFeatureMethod?.descriptor,
                     cameraConfigClass = cameraConfigMethod?.className,
-                    lutPersistenceClass = lutPersistenceMethod?.className
+                    lutPersistenceClass = lutPersistenceMethod?.className,
+                    getSupportFunction = getSupportFunctionMethod?.descriptor
                 )
                 XposedBridge.log("[$TAG] DexKit resolved: $resolved")
                 resolved
@@ -1351,6 +1378,21 @@ class MainHook : IXposedHookLoadPackage {
                 }
             })
             XposedBridge.log("[$TAG] Hooked onFeatureConflict: ${method.declaringClass.name}.${method.name}")
+        }
+
+        resolveMethod(resolved.getSupportFunction)?.let { method ->
+            XposedBridge.hookMethod(method, object : XC_MethodHook() {
+                override fun beforeHookedMethod(param: MethodHookParam) {
+                    val key = param.args.getOrNull(0) as? String ?: return
+                    if (key in FORCED_SUPPORT_FUNCTION_KEYS) {
+                        param.result = true
+                    }
+                }
+            })
+            XposedBridge.log(
+                "[$TAG] Hooked getSupportFunction: ${method.declaringClass.name}.${method.name} -> " +
+                    "force-enable $FORCED_SUPPORT_FUNCTION_KEYS"
+            )
         }
     }
 
